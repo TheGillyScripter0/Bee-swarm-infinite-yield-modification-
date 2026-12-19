@@ -20,10 +20,11 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/TheGillyScripter0/Bee
 
 A menu opens. Every tab explains itself at the top.
 
-**2. Go to the Watchdog tab and paste your Atlas URL** into the box.
+**2. Go to the Uptime tab and paste your Atlas URL** into the box.
 
 That is the loadstring link you normally use for Atlas. The tool needs it
-so it can start Atlas again if Atlas stops, and after a rejoin.
+so it can start Atlas again after a rejoin - otherwise you come back to an
+empty game with nothing running.
 
 **3. That is it.** Anti AFK and auto rejoin are already on.
 
@@ -51,17 +52,9 @@ Keeps you in the game.
   finds a different one.
 - **Give up after** — stop trying after this many failed rejoins. `0`
   means never give up.
-- **Rejoin now** — a button to test it.
-
-### Watchdog
-Sometimes Atlas stops but the game does not crash. You are still sitting
-in the server doing nothing. The watchdog notices and restarts Atlas.
-
-- **Paste your Atlas URL first** or this tab can't do anything.
-- **Reload after** — how long of nothing before it decides Atlas is stuck.
-- **Standing still = stuck** — treat not moving as Atlas having stopped.
-- **Must move** — how far you need to move to count as still working.
-- **Advanced** — ignore unless you know what Atlas sets internally.
+- **Atlas URL** — paste your Atlas link here. Used to start Atlas again
+  after a rejoin.
+- **Start Atlas now** / **Rejoin now** — buttons to test both.
 
 ### Perf
 Makes the game lighter so it survives a long session.

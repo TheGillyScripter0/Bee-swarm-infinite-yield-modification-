@@ -1,5 +1,5 @@
 --[[
-	BSW Uptime V1.05
+	BSW Uptime V1.06
 	24/7 AFK stability companion for Bee Swarm Simulator.
 
 	Runs ALONGSIDE Atlas. Atlas drives progression; this script does not
@@ -20,7 +20,7 @@ if _G.BSW_UPTIME_RUNNING and not _G.BSW_UPTIME_DEBUG then
 end
 _G.BSW_UPTIME_RUNNING = true
 
-local VERSION = "1.05"
+local VERSION = "1.06"
 
 --// ---- EDIT THIS ONE LINE IN YOUR HOSTED COPY -----------------------
 -- The raw URL this file is served from. It is queued through
@@ -116,11 +116,6 @@ UP.Defaults = {
 	rejoinMode = "same",
 	rejoinMaxRetries = 0,
 
-	watchdog = false,
-	watchdogTimeout = 300,
-	watchdogGlobal = "",
-	watchdogMoveCheck = true,
-	watchdogMoveStuds = 15,
 	atlasLoader = "",
 
 	perfMode = "off",
@@ -146,10 +141,6 @@ UP.SharedKeys = {
 	rejoinDelay = true,
 	rejoinMode = true,
 	rejoinMaxRetries = true,
-	watchdog = true,
-	watchdogTimeout = true,
-	watchdogMoveCheck = true,
-	watchdogMoveStuds = true,
 	perfMode = true,
 	fpsCap = true,
 	memGuard = true,
@@ -288,7 +279,6 @@ function UP.LoadProfile()
 	UP.Cfg = UP.Normalize(json.Config)
 	UP.Stats = type(json.Stats) == "table" and json.Stats or {
 		rejoins = 0,
-		watchdogFires = 0,
 		afkPokes = 0,
 		lastBoot = 0,
 		totalUptimeSeconds = 0,
@@ -502,7 +492,7 @@ function M.Rejoin.QueueSelf()
 		chunks[#chunks + 1] = string.format("task.wait(5) loadstring(game:HttpGet(%q))()", loader)
 	end
 	if #chunks == 0 then
-		UP.Log("rejoin", "nothing queued: set SELF_URL at the top of this file, and the Atlas loader URL in the Watchdog tab")
+		UP.Log("rejoin", "nothing queued: set SELF_URL at the top of this file, and the Atlas URL in the Uptime tab")
 		return false
 	end
 	local ok = pcall(F.queueteleport, table.concat(chunks, "\n"))
@@ -628,115 +618,27 @@ function M.Disconnect.Start()
 	end)
 end
 
---// ---- watchdog -----------------------------------------------------
--- Atlas's internals are not known here, so the watchdog does not reach
--- into it. It watches for signs the session has stopped doing anything:
--- a global Atlas is asked to update, and whether the character has moved.
--- Either one going quiet past the timeout counts as stalled.
+--// ---- Atlas loader --------------------------------------------------
+-- Atlas runs itself; this only re-runs it. The URL matters most after a
+-- rejoin, where queue_on_teleport uses it to bring Atlas back with us.
 
-M.Watchdog = {running = false, lastMove = 0, lastPos = nil, lastGlobal = nil, lastGlobalChange = 0}
+M.Atlas = {}
 
-function M.Watchdog.ReadGlobal()
-	local key = UP.Cfg.watchdogGlobal
-	if type(key) ~= "string" or key == "" then return nil end
-	local env = nil
-	pcall(function() env = getgenv() end)
-	if type(env) ~= "table" then return nil end
-	local v = env[key]
-	if type(v) == "table" or type(v) == "function" then return "present" end
-	if v == nil then return nil end
-	return tostring(v)
-end
-
-function M.Watchdog.CharacterPos()
-	local char = LocalPlayer.Character
-	if char == nil then return nil end
-	local root = char:FindFirstChild("HumanoidRootPart")
-	if root == nil then return nil end
-	return root.Position
-end
-
-function M.Watchdog.ReloadAtlas()
+function M.Atlas.Reload()
 	local loader = UP.Cfg.atlasLoader
 	if type(loader) ~= "string" or loader == "" then
-		UP.Log("watchdog", "stalled, but no Atlas loader URL set - cannot reload")
+		UP.Log("atlas", "no Atlas URL set - cannot reload")
 		return false
 	end
-	UP.Stats.watchdogFires = (UP.Stats.watchdogFires or 0) + 1
-	pcall(UP.SaveProfile)
-	UP.Log("watchdog", "reloading Atlas from loader")
 	local ok, err = pcall(function()
 		loadstring(game:HttpGet(loader))()
 	end)
 	if not ok then
-		UP.Log("watchdog", "Atlas reload failed: " .. tostring(err))
+		UP.Log("atlas", "reload failed: " .. tostring(err))
 		return false
 	end
-	UP.Log("watchdog", "Atlas reload issued")
+	UP.Log("atlas", "reload issued")
 	return true
-end
-
-function M.Watchdog.Start()
-	if M.Watchdog.running then return end
-	M.Watchdog.running = true
-	M.Watchdog.lastMove = os.time()
-	M.Watchdog.lastGlobalChange = os.time()
-	M.Watchdog.lastPos = M.Watchdog.CharacterPos()
-	M.Watchdog.lastGlobal = M.Watchdog.ReadGlobal()
-
-	task.spawn(function()
-		while M.Watchdog.running do
-			task.wait(15)
-			if UP.Cfg.watchdog then
-				local now = os.time()
-				local stalled = true
-
-				if UP.Cfg.watchdogMoveCheck then
-					local pos = M.Watchdog.CharacterPos()
-					if pos ~= nil and M.Watchdog.lastPos ~= nil then
-						local moved = (pos - M.Watchdog.lastPos).Magnitude
-						if moved >= (tonumber(UP.Cfg.watchdogMoveStuds) or 15) then
-							M.Watchdog.lastMove = now
-							M.Watchdog.lastPos = pos
-						end
-					elseif pos ~= nil then
-						M.Watchdog.lastPos = pos
-						M.Watchdog.lastMove = now
-					end
-					if (now - M.Watchdog.lastMove) < (tonumber(UP.Cfg.watchdogTimeout) or 300) then
-						stalled = false
-					end
-				else
-					stalled = false
-				end
-
-				local g = M.Watchdog.ReadGlobal()
-				if g ~= nil then
-					if g ~= M.Watchdog.lastGlobal then
-						M.Watchdog.lastGlobal = g
-						M.Watchdog.lastGlobalChange = now
-					end
-					if (now - M.Watchdog.lastGlobalChange) < (tonumber(UP.Cfg.watchdogTimeout) or 300) then
-						stalled = false
-					end
-				end
-
-				if stalled then
-					UP.Log("watchdog", "no activity for " .. tostring(UP.Cfg.watchdogTimeout) .. "s")
-					M.Watchdog.lastMove = now
-					M.Watchdog.lastGlobalChange = now
-					if not M.Watchdog.ReloadAtlas() then
-						M.Rejoin.Go("watchdog stall, no loader")
-					end
-				end
-			end
-		end
-	end)
-	UP.Log("watchdog", "started")
-end
-
-function M.Watchdog.Stop()
-	M.Watchdog.running = false
 end
 
 --// ---- performance --------------------------------------------------
@@ -993,7 +895,6 @@ local function statusText()
 		"Instance   : " .. UP.InstanceId .. (UP.Cfg.instanceLabel ~= "" and ("  (" .. UP.Cfg.instanceLabel .. ")") or ""),
 		"Uptime     : " .. UP.FormatSeconds(UP.Uptime()),
 		"Rejoins    : " .. tostring(UP.Stats.rejoins or 0),
-		"Watchdog   : " .. tostring(UP.Stats.watchdogFires or 0) .. " fires",
 		"AFK pokes  : " .. tostring(UP.Stats.afkPokes or 0),
 		"Memory     : " .. string.format("%.0f Mb", mb),
 		"Perf mode  : " .. tostring(UP.M.Perf.applied),
@@ -1100,75 +1001,35 @@ local function buildUI()
 		Callback = function(v) UP.Cfg.rejoinMaxRetries = v save() end,
 	})
 
+	UpTab:CreateParagraph({
+		Title = "Atlas",
+		Content = "Paste your Atlas loadstring URL below. After a rejoin this tool uses it to start Atlas again - otherwise you come back to an empty game with nothing running.",
+	})
+
+	E.atlasLoader = UpTab:CreateInput({
+		Name = lbl("Atlas URL (used to restart Atlas after a rejoin)", "Atlas URL"),
+		CurrentValue = UP.Cfg.atlasLoader,
+		PlaceholderText = "your Atlas loadstring link",
+		RemoveTextAfterFocusLost = false,
+		Callback = function(text) UP.Cfg.atlasLoader = tostring(text) save() end,
+	})
+
+	UpTab:CreateButton({
+		Name = "Start Atlas now",
+		Callback = function()
+			if UP.M.Atlas.Reload() then
+				note("Atlas", "Atlas started", 3)
+			else
+				note("Atlas", "No Atlas URL set, or it errored", 5)
+			end
+		end,
+	})
+
 	UpTab:CreateButton({
 		Name = "Rejoin now",
 		Callback = function()
 			note("Rejoin", "Rejoining in " .. tostring(UP.Cfg.rejoinDelay + UP.M.StaggerOffset()) .. "s", 4)
 			UP.M.Rejoin.Go("manual")
-		end,
-	})
-
-	---- Watchdog ----------------------------------------------------
-
-	local WdTab = Window:CreateTab("Watchdog", 4483362458)
-
-	WdTab:CreateParagraph({
-		Title = "Checking Atlas is still working",
-		Content = "Sometimes Atlas stops without the game crashing - you are still in the server, just standing there doing nothing. The watchdog notices and reloads Atlas.\n\nTo use it: paste the Atlas loadstring URL in the box below, then turn the watchdog on. Without that URL it cannot reload anything.",
-	})
-
-	E.watchdog = WdTab:CreateToggle({
-		Name = lbl("Watchdog enabled", "Watchdog"),
-		CurrentValue = UP.Cfg.watchdog,
-		Callback = function(v) UP.Cfg.watchdog = v save() end,
-	})
-
-	E.watchdogTimeout = numField(WdTab, {
-		Name = lbl("Reload Atlas after this long with nothing happening", "Reload after"),
-		ShortName = "Reload after",
-		Range = {60, 3600}, Increment = 30, Suffix = "s",
-		Current = UP.Cfg.watchdogTimeout,
-		Callback = function(v) UP.Cfg.watchdogTimeout = v save() end,
-	})
-
-	E.watchdogMoveCheck = WdTab:CreateToggle({
-		Name = lbl("Count standing still as Atlas being stuck", "Standing still = stuck"),
-		CurrentValue = UP.Cfg.watchdogMoveCheck,
-		Callback = function(v) UP.Cfg.watchdogMoveCheck = v save() end,
-	})
-
-	E.watchdogMoveStuds = numField(WdTab, {
-		Name = lbl("How far you must move to count as active", "Must move"),
-		ShortName = "Must move",
-		Range = {1, 200}, Increment = 1, Suffix = "studs",
-		Current = UP.Cfg.watchdogMoveStuds,
-		Callback = function(v) UP.Cfg.watchdogMoveStuds = v save() end,
-	})
-
-	E.watchdogGlobal = WdTab:CreateInput({
-		Name = lbl("Advanced: a value Atlas updates (leave blank if unsure)", "Advanced: Atlas value"),
-		CurrentValue = UP.Cfg.watchdogGlobal,
-		PlaceholderText = "getgenv() key Atlas updates",
-		RemoveTextAfterFocusLost = false,
-		Callback = function(text) UP.Cfg.watchdogGlobal = tostring(text) save() end,
-	})
-
-	E.atlasLoader = WdTab:CreateInput({
-		Name = lbl("Atlas loader URL", "Atlas URL"),
-		CurrentValue = UP.Cfg.atlasLoader,
-		PlaceholderText = "raw URL the watchdog re-runs",
-		RemoveTextAfterFocusLost = false,
-		Callback = function(text) UP.Cfg.atlasLoader = tostring(text) save() end,
-	})
-
-	WdTab:CreateButton({
-		Name = "Reload Atlas now",
-		Callback = function()
-			if UP.M.Watchdog.ReloadAtlas() then
-				note("Watchdog", "Atlas reload issued", 3)
-			else
-				note("Watchdog", "No loader URL set, or the reload errored", 5)
-			end
 		end,
 	})
 
@@ -1334,10 +1195,6 @@ local function buildUI()
 		pcall(function() E.autoRejoin:Set(UP.Cfg.autoRejoin) end)
 		pcall(function() E.rejoinDelay:Set(UP.Cfg.rejoinDelay) end)
 		pcall(function() E.rejoinMaxRetries:Set(UP.Cfg.rejoinMaxRetries) end)
-		pcall(function() E.watchdog:Set(UP.Cfg.watchdog) end)
-		pcall(function() E.watchdogTimeout:Set(UP.Cfg.watchdogTimeout) end)
-		pcall(function() E.watchdogMoveCheck:Set(UP.Cfg.watchdogMoveCheck) end)
-		pcall(function() E.watchdogMoveStuds:Set(UP.Cfg.watchdogMoveStuds) end)
 		pcall(function() E.fpsCap:Set(UP.Cfg.fpsCap) end)
 		pcall(function() E.memGuard:Set(UP.Cfg.memGuard) end)
 		pcall(function() E.memLimitMb:Set(UP.Cfg.memLimitMb) end)
@@ -1362,7 +1219,7 @@ local function boot()
 		UP.Ready = true
 	else
 		UP.Cfg = UP.Normalize(nil)
-		UP.Stats = {rejoins = 0, watchdogFires = 0, afkPokes = 0, lastBoot = 0, totalUptimeSeconds = 0}
+		UP.Stats = {rejoins = 0, afkPokes = 0, lastBoot = 0, totalUptimeSeconds = 0}
 		UP.Baseline = {}
 		UP.Ready = false
 		warn("[BSW Uptime] executor filesystem unavailable: settings will not persist this session")
@@ -1394,7 +1251,6 @@ local function boot()
 
 	if UP.Cfg.antiAfk then UP.M.AntiAfk.Start() end
 	UP.M.Disconnect.Start()
-	UP.M.Watchdog.Start()
 	UP.M.MemGuard.Start()
 	UP.M.Restart.Start()
 	UP.M.Sync.Start()
