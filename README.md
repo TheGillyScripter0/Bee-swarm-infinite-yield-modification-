@@ -1,76 +1,116 @@
-# Bee-swarm-infinite-yield-modification-
+# Bee Swarm AFK Tool
 
-Two Bee Swarm Simulator scripts. Credit for Infinite Yield goes to Edge
-and the Infinite Yield contributors; credit for Rayfield goes to Sirius.
+A small tool that keeps Bee Swarm Simulator running while you are away.
 
-## uptime.lua — BSW Uptime V1.04
+**It does not play the game.** Atlas does that. This sits alongside Atlas
+and makes sure the game is still running an hour later — and eight hours
+later.
 
-24/7 AFK stability companion. Runs **alongside Atlas**. Atlas drives
-progression; this does not farm, convert, move or play. It keeps the
-session alive, puts it back after a disconnect, and keeps parallel
-windows from overwriting each other's settings.
+Free to use and share.
+
+---
+
+## Setup
+
+**1. Run this in your executor:**
 
 ```lua
 loadstring(game:HttpGet("https://raw.githubusercontent.com/TheGillyScripter0/Bee-swarm-infinite-yield-modification-/main/uptime.lua"))()
 ```
 
-Rayfield UI, six tabs: Status, Uptime, Watchdog, Perf, Schedule, Instance.
+A menu opens. Every tab explains itself at the top.
 
-| Module | Behaviour |
-|---|---|
-| Anti AFK | answers `LocalPlayer.Idled` with VirtualUser input |
-| Rejoin | on error prompt or failed teleport; same server or a new one |
-| Watchdog | reloads Atlas when nothing has moved or ticked past a timeout |
-| Perf | off / low / potato, FPS cap, strips effects and particles |
-| Memory guard | rejoins when the client passes a memory ceiling |
-| Scheduled restart | rejoins every N hours |
-| Stagger | per-account offset so many windows do not rejoin as one wave |
-| Profiles | per-account config, shared keys merged on write |
-| Log | per-instance file under `bsw_uptime/logs/` |
+**2. Go to the Watchdog tab and paste your Atlas URL** into the box.
 
-Set the **Atlas loader URL** in the Watchdog tab once per account. That
-is what the watchdog re-runs on a stall, and what gets queued alongside
-this script after a rejoin.
+That is the loadstring link you normally use for Atlas. The tool needs it
+so it can start Atlas again if Atlas stops, and after a rejoin.
 
-`SELF_URL` at the top of the file is already set to this repo's raw
-path. If you fork or move the file, change it — it is what
-`queue_on_teleport` uses to bring the script back after a rejoin. The
-Status tab shows `Self URL: set` when it is wired.
+**3. That is it.** Anti AFK and auto rejoin are already on.
 
-### Storage
+If you run more than one account, run the same line in each window. They
+will not fight over each other's settings.
 
-- `bsw_uptime/profiles/<UserId>.json` — this account's config and counters
-- `bsw_uptime/profiles/shared.json` — keys every window should agree on
-- `bsw_uptime/logs/<UserId>.log` — event log, tail-trimmed
+---
 
-Rayfield's own `ConfigurationSaving` is off. Two config systems writing
-the same values is how multi-instance setups lose settings.
+## What each tab does
 
-`_G.BSW_UPTIME` is the live handle if you want to read status elsewhere.
+### Status
+What this window is doing right now. How long it has been up, how many
+times it has rejoined, how much memory the game is using.
 
-## Infinite yield modified v1.00 — IY-BSW V1.01
+Three lines at the bottom say **yes** or **NO**. If any says NO, that
+feature will not work on your executor — nothing you can fix in the menu.
 
-Fork of Infinite Yield 6.5 with the settings layer rebuilt for
-multi-instance use: `IY_FE.iy` replaced by a shared store plus a
-per-account profile, `updatesaves()` made merge-on-write so parallel
-windows stop reverting each other, an advisory lock around the shared
-write, and a poller that picks up changes made in another window.
+### Uptime
+Keeps you in the game.
+
+- **Anti AFK** — stops Roblox kicking you for standing still. Leave on.
+- **Auto rejoin** — puts you back in if you get disconnected. Leave on.
+- **Rejoin delay** — how long to wait before going back in.
+- **Rejoin into** — `same` goes back to the server you were in, `new`
+  finds a different one.
+- **Give up after** — stop trying after this many failed rejoins. `0`
+  means never give up.
+- **Rejoin now** — a button to test it.
+
+### Watchdog
+Sometimes Atlas stops but the game does not crash. You are still sitting
+in the server doing nothing. The watchdog notices and restarts Atlas.
+
+- **Paste your Atlas URL first** or this tab can't do anything.
+- **Reload after** — how long of nothing before it decides Atlas is stuck.
+- **Standing still = stuck** — treat not moving as Atlas having stopped.
+- **Must move** — how far you need to move to count as still working.
+- **Advanced** — ignore unless you know what Atlas sets internally.
+
+### Perf
+Makes the game lighter so it survives a long session.
+
+- **off** — change nothing.
+- **low** — no shadows or glow.
+- **potato** — also turns off particles, sound and textures.
+
+Use **potato** if you run several windows at once.
+
+- **FPS cap** — lower is lighter. 30 is fine for AFK.
+- **Memory guard** — rejoin if the game eats too much memory.
+
+### Schedule
+- **Restart every few hours** — rejoining now and then clears out what the
+  game piles up. 6 hours is a good starting point.
+- **Spread rejoins** — only matters with several windows. Without it they
+  all rejoin on the same second and queue behind each other.
+
+### Instance
+- **Label** — a name for this window so you can tell them apart.
+- **Push settings / Pull settings** — copy settings between your windows.
+- **Save a log** — writes what happened to a file.
+
+---
+
+## Where settings are saved
+
+In a `bsw_uptime` folder next to your executor. One file per Roblox
+account, so running ten windows does not make them overwrite each other.
+
+---
+
+## Also in this repo
+
+`Infinite yield modified v1.00` — a copy of Infinite Yield with its
+settings fixed to work across several windows. Only load it if you also
+want Infinite Yield's admin commands. Not needed for the AFK tool.
 
 ```lua
 loadstring(game:HttpGet("https://raw.githubusercontent.com/TheGillyScripter0/Bee-swarm-infinite-yield-modification-/main/Infinite%20yield%20modified%20v1.00"))()
 ```
 
-Commands added: `farmcfg` `farmreset` `farmsave` `farmload` `farmdel`
-`farmlist` `iyprofile` `pullshared` `pushshared` `pinlocal` `unpinlocal`
-`syncrate` `instlabel`.
+---
 
-This file is independent of `uptime.lua` — load it only if you also want
-Infinite Yield's admin console.
+## Credits
 
-## Licences
-
-- Infinite Yield: MIT, copyright (c) 2026 EdgeIY. See `LICENSE`.
-  Upstream: https://github.com/EdgeIY/infiniteyield
-- Rayfield Interface Suite: Apache 2.0, by Sirius. See
+- **Infinite Yield** by Edge and contributors — MIT, see `LICENSE`.
+  https://github.com/EdgeIY/infiniteyield
+- **Rayfield** (the menu) by Sirius — Apache 2.0, see
   `RAYFIELD_LICENSE_Apache2.0`.
-  Upstream: https://github.com/SiriusSoftwareLtd/Rayfield
+  https://github.com/SiriusSoftwareLtd/Rayfield

@@ -1,5 +1,5 @@
 --[[
-	BSW Uptime V1.04
+	BSW Uptime V1.05
 	24/7 AFK stability companion for Bee Swarm Simulator.
 
 	Runs ALONGSIDE Atlas. Atlas drives progression; this script does not
@@ -20,7 +20,7 @@ if _G.BSW_UPTIME_RUNNING and not _G.BSW_UPTIME_DEBUG then
 end
 _G.BSW_UPTIME_RUNNING = true
 
-local VERSION = "1.04"
+local VERSION = "1.05"
 
 --// ---- EDIT THIS ONE LINE IN YOUR HOSTED COPY -----------------------
 -- The raw URL this file is served from. It is queued through
@@ -1025,6 +1025,11 @@ local function buildUI()
 
 	local StatusTab = Window:CreateTab("Status", 4483362458)
 
+	StatusTab:CreateParagraph({
+		Title = "What is this?",
+		Content = "A tool that keeps Bee Swarm running while you are away. It does not play the game - Atlas does that. This just stops you getting kicked, puts you back in if you get disconnected, and keeps the game running smoothly overnight.\n\nThe numbers below reset each time you rejoin.",
+	})
+
 	E.status = StatusTab:CreateParagraph({Title = "Session", Content = statusText()})
 
 	E.log = StatusTab:CreateParagraph({
@@ -1043,6 +1048,11 @@ local function buildUI()
 	---- Uptime ------------------------------------------------------
 
 	local UpTab = Window:CreateTab("Uptime", 4483362458)
+
+	UpTab:CreateParagraph({
+		Title = "Staying in the game",
+		Content = "Anti AFK stops Roblox kicking you for standing still. Auto rejoin puts you back in if you get disconnected or kicked.\n\nIf you are not sure, leave both on.",
+	})
 
 	E.antiAfk = UpTab:CreateToggle({
 		Name = "Anti AFK",
@@ -1069,7 +1079,7 @@ local function buildUI()
 	})
 
 	E.rejoinMode = UpTab:CreateDropdown({
-		Name = lbl("Rejoin target", "Rejoin to"),
+		Name = lbl("Rejoin into: same = your server, new = a different one", "Rejoin into"),
 		Options = {"same", "new"},
 		CurrentOption = {UP.Cfg.rejoinMode},
 		MultipleOptions = false,
@@ -1083,8 +1093,8 @@ local function buildUI()
 	})
 
 	E.rejoinMaxRetries = numField(UpTab, {
-		Name = "Rejoin retry cap (0 = unlimited)",
-		ShortName = "Retry cap",
+		Name = lbl("Give up after this many failed rejoins (0 = never give up)", "Give up after"),
+		ShortName = "Give up after",
 		Range = {0, 100}, Increment = 1, Suffix = "",
 		Current = UP.Cfg.rejoinMaxRetries,
 		Callback = function(v) UP.Cfg.rejoinMaxRetries = v save() end,
@@ -1102,6 +1112,11 @@ local function buildUI()
 
 	local WdTab = Window:CreateTab("Watchdog", 4483362458)
 
+	WdTab:CreateParagraph({
+		Title = "Checking Atlas is still working",
+		Content = "Sometimes Atlas stops without the game crashing - you are still in the server, just standing there doing nothing. The watchdog notices and reloads Atlas.\n\nTo use it: paste the Atlas loadstring URL in the box below, then turn the watchdog on. Without that URL it cannot reload anything.",
+	})
+
 	E.watchdog = WdTab:CreateToggle({
 		Name = lbl("Watchdog enabled", "Watchdog"),
 		CurrentValue = UP.Cfg.watchdog,
@@ -1109,29 +1124,29 @@ local function buildUI()
 	})
 
 	E.watchdogTimeout = numField(WdTab, {
-		Name = "Stall timeout",
-		ShortName = "Stall after",
+		Name = lbl("Reload Atlas after this long with nothing happening", "Reload after"),
+		ShortName = "Reload after",
 		Range = {60, 3600}, Increment = 30, Suffix = "s",
 		Current = UP.Cfg.watchdogTimeout,
 		Callback = function(v) UP.Cfg.watchdogTimeout = v save() end,
 	})
 
 	E.watchdogMoveCheck = WdTab:CreateToggle({
-		Name = lbl("Treat no movement as stalled", "Movement check"),
+		Name = lbl("Count standing still as Atlas being stuck", "Standing still = stuck"),
 		CurrentValue = UP.Cfg.watchdogMoveCheck,
 		Callback = function(v) UP.Cfg.watchdogMoveCheck = v save() end,
 	})
 
 	E.watchdogMoveStuds = numField(WdTab, {
-		Name = "Movement threshold",
-		ShortName = "Move at least",
+		Name = lbl("How far you must move to count as active", "Must move"),
+		ShortName = "Must move",
 		Range = {1, 200}, Increment = 1, Suffix = "studs",
 		Current = UP.Cfg.watchdogMoveStuds,
 		Callback = function(v) UP.Cfg.watchdogMoveStuds = v save() end,
 	})
 
 	E.watchdogGlobal = WdTab:CreateInput({
-		Name = lbl("Atlas heartbeat global (optional)", "Heartbeat key"),
+		Name = lbl("Advanced: a value Atlas updates (leave blank if unsure)", "Advanced: Atlas value"),
 		CurrentValue = UP.Cfg.watchdogGlobal,
 		PlaceholderText = "getgenv() key Atlas updates",
 		RemoveTextAfterFocusLost = false,
@@ -1161,6 +1176,11 @@ local function buildUI()
 
 	local PerfTab = Window:CreateTab("Perf", 4483362458)
 
+	PerfTab:CreateParagraph({
+		Title = "Making the game lighter",
+		Content = "A game left running for days gets slower and slower. These settings turn off things you do not need while AFK.\n\noff = change nothing.  low = no shadows or glow.  potato = also kills particles, sound and textures. Use potato if you run several windows at once.",
+	})
+
 	E.perfMode = PerfTab:CreateDropdown({
 		Name = lbl("Performance mode", "Perf mode"),
 		Options = {"off", "low", "potato"},
@@ -1189,7 +1209,7 @@ local function buildUI()
 	})
 
 	E.memGuard = PerfTab:CreateToggle({
-		Name = lbl("Rejoin when memory is too high", "Memory guard"),
+		Name = lbl("Rejoin if the game uses too much memory", "Memory guard"),
 		CurrentValue = UP.Cfg.memGuard,
 		Callback = function(v) UP.Cfg.memGuard = v save() end,
 	})
@@ -1214,8 +1234,13 @@ local function buildUI()
 
 	local SchedTab = Window:CreateTab("Schedule", 4483362458)
 
+	SchedTab:CreateParagraph({
+		Title = "Restarting on a timer",
+		Content = "Rejoining every few hours clears out whatever the game has piled up. Six hours is a sensible starting point.\n\nStagger matters if you run more than one window: without it they all rejoin on the same second and queue up behind each other.",
+	})
+
 	E.scheduledRestart = SchedTab:CreateToggle({
-		Name = lbl("Restart on a schedule", "Scheduled restart"),
+		Name = lbl("Restart every few hours", "Timed restart"),
 		CurrentValue = UP.Cfg.scheduledRestart,
 		Callback = function(v) UP.Cfg.scheduledRestart = v save() end,
 	})
@@ -1229,7 +1254,7 @@ local function buildUI()
 	})
 
 	E.stagger = SchedTab:CreateToggle({
-		Name = lbl("Stagger rejoins across windows", "Stagger rejoins"),
+		Name = lbl("Spread rejoins out across windows", "Spread rejoins"),
 		CurrentValue = UP.Cfg.stagger,
 		Callback = function(v) UP.Cfg.stagger = v save() end,
 	})
@@ -1246,6 +1271,11 @@ local function buildUI()
 
 	local InstTab = Window:CreateTab("Instance", 4483362458)
 
+	InstTab:CreateParagraph({
+		Title = "Running more than one account",
+		Content = "Settings save separately for each Roblox account, so your windows will not overwrite each other. Change a setting in one window and press Push to send it to the rest; press Pull to take theirs.\n\nThe label is just a name for this window so you can tell them apart.",
+	})
+
 	E.instanceLabel = InstTab:CreateInput({
 		Name = lbl("Instance label", "Label"),
 		CurrentValue = UP.Cfg.instanceLabel,
@@ -1259,13 +1289,13 @@ local function buildUI()
 	})
 
 	E.logEnabled = InstTab:CreateToggle({
-		Name = lbl("Write a log file for this instance", "Log to file"),
+		Name = lbl("Save a log file for this window", "Save a log"),
 		CurrentValue = UP.Cfg.logEnabled,
 		Callback = function(v) UP.Cfg.logEnabled = v save() end,
 	})
 
 	InstTab:CreateButton({
-		Name = lbl("Push settings to other windows", "Push shared"),
+		Name = lbl("Push my settings to my other windows", "Push settings"),
 		Callback = function()
 			local ok = false
 			pcall(function() ok = UP.FlushShared() end)
@@ -1274,7 +1304,7 @@ local function buildUI()
 	})
 
 	InstTab:CreateButton({
-		Name = lbl("Pull settings from other windows", "Pull shared"),
+		Name = lbl("Pull settings from my other windows", "Pull settings"),
 		Callback = function()
 			local changed = false
 			pcall(function() changed = UP.PullShared() end)
@@ -1283,25 +1313,10 @@ local function buildUI()
 		end,
 	})
 
-	if MOBILE then
-		InstTab:CreateParagraph({
-			Title = "BSW Uptime V" .. UP.Version,
-			Content = "Runs alongside Atlas. Atlas plays; this keeps the session up.\n\nRayfield by Sirius, Apache 2.0.",
-		})
-	else
-		InstTab:CreateParagraph({
-			Title = "BSW Uptime V" .. UP.Version,
-			Content = "A 24/7 AFK companion. Atlas drives progression; this script only keeps the session alive, puts it back after a disconnect, and keeps every window's settings from overwriting each other.",
-		})
-		InstTab:CreateParagraph({
-			Title = "Storage",
-			Content = "Settings live in " .. UP.ProfilePath .. ", shared keys in " .. UP.SharedPath .. ". Rayfield's own config saving is off so there is one store, not two.",
-		})
-		InstTab:CreateParagraph({
-			Title = "Rayfield Interface Suite",
-			Content = "By Sirius. Apache License 2.0.\ngithub.com/SiriusSoftwareLtd/Rayfield",
-		})
-	end
+	InstTab:CreateParagraph({
+		Title = "BSW Uptime V" .. UP.Version,
+		Content = "Free to use and share. Menu by Rayfield (Sirius).\n\nYour settings are saved in the " .. UP.Root .. " folder next to your executor.",
+	})
 
 	---- live refresh ------------------------------------------------
 
