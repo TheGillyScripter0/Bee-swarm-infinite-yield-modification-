@@ -1,5 +1,5 @@
 --[[
-	BSW Uptime V1.06
+	BSW Uptime V1.07
 	24/7 AFK stability companion for Bee Swarm Simulator.
 
 	Runs ALONGSIDE Atlas. Atlas drives progression; this script does not
@@ -20,7 +20,7 @@ if _G.BSW_UPTIME_RUNNING and not _G.BSW_UPTIME_DEBUG then
 end
 _G.BSW_UPTIME_RUNNING = true
 
-local VERSION = "1.06"
+local VERSION = "1.07"
 
 --// ---- EDIT THIS ONE LINE IN YOUR HOSTED COPY -----------------------
 -- The raw URL this file is served from. It is queued through
@@ -475,6 +475,10 @@ M.Rejoin = {inFlight = false, attempts = 0}
 
 -- Re-arm the script after the teleport. Without this the window comes
 -- back with nothing loaded and sits there until someone notices.
+-- queue_on_teleport fires on ANY teleport, not only one we start, so
+-- queueing at boot also covers server shutdowns and game-initiated
+-- teleports. Called again after each rejoin because most executors
+-- clear the queue once it has run.
 function M.Rejoin.QueueSelf()
 	if F.queueteleport == nil then
 		UP.Log("rejoin", "no queue_on_teleport on this executor, script will NOT auto-reload after rejoin")
@@ -639,6 +643,119 @@ function M.Atlas.Reload()
 	end
 	UP.Log("atlas", "reload issued")
 	return true
+end
+
+--// ---- autoexec -----------------------------------------------------
+-- queue_on_teleport covers teleports. It cannot cover a client crash or
+-- a fresh Roblox launch, because no teleport happens. For those the
+-- executor has to run us on every join, which means a file in its
+-- autoexec folder. One switch writes it, one switch removes it.
+
+M.Autoexec = {}
+
+-- Executors disagree on the folder name. Nothing here guesses a name
+-- that is not checked against the filesystem first.
+M.Autoexec.Candidates = {
+	"autoexec",
+	"Autoexec",
+	"AutoExec",
+	"auto exec",
+	"autoexecute",
+	"workspace/autoexec",
+	"scripts/autoexec",
+}
+
+M.Autoexec.FileName = "bsw_uptime_autoexec.lua"
+
+function M.Autoexec.Folder()
+	if F.isfolder == nil then return nil end
+	for _, dir in ipairs(M.Autoexec.Candidates) do
+		local exists = false
+		pcall(function() exists = F.isfolder(dir) end)
+		if exists then return dir end
+	end
+	return nil
+end
+
+function M.Autoexec.Path()
+	local dir = M.Autoexec.Folder()
+	if dir == nil then return nil end
+	return dir .. "/" .. M.Autoexec.FileName
+end
+
+function M.Autoexec.SelfUrl()
+	local url = _G.BSW_UPTIME_SELF_URL
+	if type(url) ~= "string" or url == "" then url = SELF_URL end
+	if type(url) ~= "string" then return "" end
+	return url
+end
+
+-- Installed means the file is there AND still loads something. An
+-- executor with no delfile gets the file blanked instead of deleted, so
+-- checking existence alone would report ON after the user switched it off.
+function M.Autoexec.Installed()
+	local path = M.Autoexec.Path()
+	if path == nil then return false end
+	local body = UP.ReadRaw(path)
+	if body == nil then return false end
+	return string.find(body, "loadstring", 1, true) ~= nil
+end
+
+-- Why it cannot be switched on, in words the user can act on.
+function M.Autoexec.Blocker()
+	if F.writefile == nil or F.isfolder == nil or F.isfile == nil then
+		return "your executor does not give scripts file access"
+	end
+	if M.Autoexec.Folder() == nil then
+		return "no autoexec folder found next to your executor"
+	end
+	if M.Autoexec.SelfUrl() == "" then
+		return "SELF_URL is not set in this copy of the script"
+	end
+	return nil
+end
+
+function M.Autoexec.Install()
+	local blocker = M.Autoexec.Blocker()
+	if blocker ~= nil then
+		UP.Log("autoexec", "cannot install: " .. blocker)
+		return false, blocker
+	end
+	local path = M.Autoexec.Path()
+	local body = table.concat({
+		"-- BSW Uptime autoexec loader",
+		"-- Written by the BSW Uptime menu. Delete this file, or switch",
+		"-- 'Start automatically' off in the menu, to stop it running.",
+		string.format("loadstring(game:HttpGet(%q))()", M.Autoexec.SelfUrl()),
+	}, "\n")
+	local ok = UP.WriteRaw(path, body)
+	if ok then
+		UP.Log("autoexec", "installed at " .. path)
+		return true, nil
+	end
+	UP.Log("autoexec", "write failed at " .. path)
+	return false, "the write was refused by your executor"
+end
+
+function M.Autoexec.Remove()
+	local path = M.Autoexec.Path()
+	if path == nil then return true end
+	if not M.Autoexec.Installed() then return true end
+	if F.delfile ~= nil then
+		local ok = pcall(F.delfile, path)
+		if ok and not M.Autoexec.Installed() then
+			UP.Log("autoexec", "removed " .. path)
+			return true
+		end
+	end
+	-- No delfile: blank the file so it runs nothing, and say so plainly.
+	local ok = UP.WriteRaw(path, "-- BSW Uptime autoexec disabled\n")
+	if ok then
+		UP.Log("autoexec", "no delfile on this executor, blanked " .. path .. " instead")
+		return true
+	end
+	UP.Log("autoexec", "could not remove " .. path)
+	return false
 end
 
 --// ---- performance --------------------------------------------------
@@ -902,6 +1019,7 @@ local function statusText()
 		"Store      : " .. (UP.Ready and "ready" or "UNAVAILABLE - nothing will persist"),
 		"Queue hook : " .. (F.queueteleport ~= nil and "yes" or "NO - will not reload after rejoin"),
 		"Self URL   : " .. (((type(_G.BSW_UPTIME_SELF_URL) == "string" and _G.BSW_UPTIME_SELF_URL ~= "") or SELF_URL ~= "") and "set" or "NOT SET - no self reload"),
+		"Auto start : " .. (UP.M.Autoexec.Installed() and "on" or (UP.M.Autoexec.Blocker() or "off")),
 		"VirtualUser: " .. (VirtualUser ~= nil and "yes" or "NO - anti-AFK disabled"),
 	}, "\n")
 end
@@ -999,6 +1117,32 @@ local function buildUI()
 		Range = {0, 100}, Increment = 1, Suffix = "",
 		Current = UP.Cfg.rejoinMaxRetries,
 		Callback = function(v) UP.Cfg.rejoinMaxRetries = v save() end,
+	})
+
+	UpTab:CreateParagraph({
+		Title = "Coming back on its own",
+		Content = "After a rejoin or a server shutdown this tool restarts itself and Atlas automatically - nothing to set up.\n\nIt cannot do that if Roblox crashes or you close and reopen it, because nothing is running to notice. The switch below handles that by asking your executor to run this script every time you join.",
+	})
+
+	E.autoexec = UpTab:CreateToggle({
+		Name = lbl("Start automatically every time I join", "Start automatically"),
+		CurrentValue = UP.M.Autoexec.Installed(),
+		Callback = function(v)
+			if v then
+				local ok, why = UP.M.Autoexec.Install()
+				if ok then
+					note("Auto start", "On. This will run by itself from now on.", 4)
+				else
+					note("Auto start", "Could not turn on: " .. tostring(why), 7)
+					pcall(function() E.autoexec:Set(false) end)
+				end
+			else
+				local ok = UP.M.Autoexec.Remove()
+				note("Auto start", ok and "Off." or "Could not remove the file - delete it by hand.", 5)
+				pcall(function() E.autoexec:Set(UP.M.Autoexec.Installed()) end)
+			end
+			pcall(function() E.status:Set({Title = "Session", Content = statusText()}) end)
+		end,
 	})
 
 	UpTab:CreateParagraph({
@@ -1248,6 +1392,11 @@ local function boot()
 	pcall(UP.SaveProfile)
 
 	UP.M.Perf.Apply(UP.Cfg.perfMode)
+
+	-- Queue now rather than at rejoin time. queue_on_teleport fires on any
+	-- teleport, so this also catches a server shutdown or a teleport the
+	-- game starts itself - neither of which runs our rejoin code.
+	UP.M.Rejoin.QueueSelf()
 
 	if UP.Cfg.antiAfk then UP.M.AntiAfk.Start() end
 	UP.M.Disconnect.Start()

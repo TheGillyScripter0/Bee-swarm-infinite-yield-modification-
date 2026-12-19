@@ -26,7 +26,10 @@ That is the loadstring link you normally use for Atlas. The tool needs it
 so it can start Atlas again after a rejoin - otherwise you come back to an
 empty game with nothing running.
 
-**3. That is it.** Anti AFK and auto rejoin are already on.
+**3. Turn on "Start automatically"** on the same tab if you want it to
+run every time you open Roblox.
+
+**4. That is it.** Anti AFK and auto rejoin are already on.
 
 If you run more than one account, run the same line in each window. They
 will not fight over each other's settings.
@@ -52,9 +55,18 @@ Keeps you in the game.
   finds a different one.
 - **Give up after** — stop trying after this many failed rejoins. `0`
   means never give up.
+- **Start automatically** — one switch. Writes a small file into your
+  executor's autoexec folder so this runs every time you join, even after
+  a crash or restarting Roblox. Switch it off and the file is removed.
+  If it cannot turn on it tells you why.
 - **Atlas URL** — paste your Atlas link here. Used to start Atlas again
   after a rejoin.
 - **Start Atlas now** / **Rejoin now** — buttons to test both.
+
+You do **not** need the switch for ordinary rejoins or server shutdowns -
+the tool already brings itself and Atlas back on its own. The switch is
+only for when Roblox crashes or you close and reopen it, because nothing
+is running to notice.
 
 ### Perf
 Makes the game lighter so it survives a long session.
