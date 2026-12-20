@@ -1,5 +1,5 @@
 --[[
-	BSW Uptime V1.08
+	BSW Uptime V1.09
 	24/7 AFK stability companion for Bee Swarm Simulator.
 
 	Runs ALONGSIDE Atlas. Atlas drives progression; this script does not
@@ -20,7 +20,7 @@ if _G.BSW_UPTIME_RUNNING and not _G.BSW_UPTIME_DEBUG then
 end
 _G.BSW_UPTIME_RUNNING = true
 
-local VERSION = "1.08"
+local VERSION = "1.09"
 
 --// ---- EDIT THIS ONE LINE IN YOUR HOSTED COPY -----------------------
 -- The raw URL this file is served from. It is queued through
@@ -129,6 +129,16 @@ UP.Defaults = {
 	stop3dRendering = false,
 	resweepSeconds = 120,
 
+	hideRobloxUi = false,
+	killNewEffects = false,
+	emergencyMb = 0,
+	logErrors = true,
+	crashBreaker = true,
+	breakerMax = 5,
+	breakerWindowMin = 10,
+	backoffBase = 10,
+	backoffMax = 300,
+
 	memGuard = false,
 	memLimitMb = 4000,
 
@@ -158,6 +168,15 @@ UP.SharedKeys = {
 	noTerrainDecoration = true,
 	stop3dRendering = true,
 	resweepSeconds = true,
+	hideRobloxUi = true,
+	killNewEffects = true,
+	emergencyMb = true,
+	logErrors = true,
+	crashBreaker = true,
+	breakerMax = true,
+	breakerWindowMin = true,
+	backoffBase = true,
+	backoffMax = true,
 	memGuard = true,
 	memLimitMb = true,
 	scheduledRestart = true,
@@ -297,6 +316,11 @@ function UP.LoadProfile()
 		afkPokes = 0,
 		lastBoot = 0,
 		totalUptimeSeconds = 0,
+		crashes = 0,
+		lastAlive = 0,
+		cleanExit = true,
+		recentRejoins = {},
+		breakerTripped = false,
 	}
 	UP.Baseline = {}
 	for key in pairs(UP.SharedKeys) do
@@ -562,18 +586,30 @@ function M.Rejoin.Go(reason)
 		UP.Log("rejoin", "retry cap of " .. tostring(cap) .. " reached, staying down")
 		return
 	end
+	-- Counts persist in the profile, so this holds across a rejoin rather
+	-- than resetting every launch the way an in-memory counter would.
+	if M.Crash.BreakerTripped() then
+		UP.Log("rejoin", "breaker is tripped, not rejoining. Reset it in the Crash tab.")
+		return
+	end
 	M.Rejoin.inFlight = true
 	M.Rejoin.attempts = M.Rejoin.attempts + 1
 	UP.Stats.rejoins = (UP.Stats.rejoins or 0) + 1
-	pcall(UP.SaveProfile)
+	M.Crash.RecordRejoin()
 
-	local wait = (tonumber(UP.Cfg.rejoinDelay) or 10) + M.StaggerOffset()
-	UP.Log("rejoin", string.format("reason=%s attempt=%d waiting %ds",
-		tostring(reason), M.Rejoin.attempts, wait))
+	-- Whichever is longer: the delay you set, or the backoff for how many
+	-- times we have already tried.
+	local base = tonumber(UP.Cfg.rejoinDelay) or 10
+	local backoff = M.Crash.BackoffSeconds(M.Rejoin.attempts)
+	local wait = math.max(base, backoff) + M.StaggerOffset()
+	UP.Log("rejoin", string.format("reason=%s attempt=%d backoff=%ds waiting %ds",
+		tostring(reason), M.Rejoin.attempts, backoff, wait))
 
 	task.spawn(function()
 		task.wait(wait)
 		M.Rejoin.QueueSelf()
+		-- Our own teleport is not a crash; say so before we go.
+		M.Crash.MarkCleanExit()
 		local placeId = game.PlaceId
 		local target = nil
 		if UP.Cfg.rejoinMode == "new" then
@@ -1055,6 +1091,204 @@ function M.MemGuard.Stop()
 	M.MemGuard.running = false
 end
 
+--// ---- anti crash ----------------------------------------------------
+-- Three different jobs under one heading: stop the client doing work it
+-- does not need, notice when it died, and refuse to loop forever if it
+-- keeps dying.
+
+M.Crash = {}
+
+--// --- 1. give the client less to do ---
+
+-- The Roblox topbar, chat, playerlist and backpack are all rendered UI
+-- that an unattended window has no use for.
+function M.Crash.HideRobloxUi(hide)
+	local ok = pcall(function()
+		local StarterGui = game:GetService("StarterGui")
+		StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.All, not hide)
+	end)
+	if not ok then
+		UP.Log("crash", "could not change the Roblox interface")
+	end
+	return ok
+end
+
+-- The RAM sweep runs on a timer, so effects that spawn between sweeps
+-- are rendered until the next one. This kills them as they appear.
+M.Crash.effectHook = nil
+
+function M.Crash.KillNewEffects(on)
+	if M.Crash.effectHook ~= nil then
+		pcall(function() M.Crash.effectHook:Disconnect() end)
+		M.Crash.effectHook = nil
+	end
+	if not on then return true end
+	local ok = pcall(function()
+		M.Crash.effectHook = Workspace.DescendantAdded:Connect(function(obj)
+			if obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Smoke")
+				or obj:IsA("Fire") or obj:IsA("Sparkles") or obj:IsA("Beam") then
+				pcall(function() obj.Enabled = false end)
+			elseif obj:IsA("Sound") and UP.Cfg.stripSounds then
+				pcall(function() obj:Stop() obj:Destroy() end)
+			end
+		end)
+	end)
+	if ok then
+		UP.Log("crash", "killing new effects as they spawn")
+	end
+	return ok
+end
+
+--// --- 2. notice when it died ---
+
+function M.Crash.LuaHeapMb()
+	local kb = 0
+	pcall(function() kb = collectgarbage("count") end)
+	return kb / 1024
+end
+
+-- A breadcrumb written every 30s. On the next boot, a recent breadcrumb
+-- plus cleanExit = false means the client died rather than left.
+function M.Crash.StartBreadcrumb()
+	if M.Crash.crumbing then return end
+	M.Crash.crumbing = true
+	task.spawn(function()
+		while M.Crash.crumbing do
+			task.wait(30)
+			UP.Stats.lastAlive = os.time()
+			UP.Stats.cleanExit = false
+			pcall(UP.SaveProfile)
+		end
+	end)
+end
+
+-- Called before any teleport we start, so our own rejoin is not counted
+-- as a crash on the way back in.
+function M.Crash.MarkCleanExit()
+	UP.Stats.cleanExit = true
+	UP.Stats.lastAlive = os.time()
+	pcall(UP.SaveProfile)
+end
+
+-- Run once at boot, before the breadcrumb loop starts.
+function M.Crash.DetectPreviousCrash()
+	local last = tonumber(UP.Stats.lastAlive) or 0
+	local clean = UP.Stats.cleanExit
+	if last == 0 then return false end
+	if clean == true then return false end
+	local gap = os.time() - last
+	-- A gap under two minutes means the client was alive moments before
+	-- this boot, without ever marking a clean exit.
+	if gap >= 0 and gap < 120 then
+		UP.Stats.crashes = (UP.Stats.crashes or 0) + 1
+		UP.Log("crash", string.format("previous session ended without warning %ds ago (crash %d)",
+			gap, UP.Stats.crashes))
+		pcall(UP.SaveProfile)
+		return true
+	end
+	return false
+end
+
+function M.Crash.StartErrorLog()
+	if not UP.Cfg.logErrors then return end
+	pcall(function()
+		local ScriptContext = game:GetService("ScriptContext")
+		ScriptContext.Error:Connect(function(message, trace, src)
+			UP.Log("error", tostring(message))
+		end)
+	end)
+	UP.Log("crash", "logging script errors")
+end
+
+function M.Crash.StartEmergencyGuard()
+	if M.Crash.guarding then return end
+	M.Crash.guarding = true
+	task.spawn(function()
+		while M.Crash.guarding do
+			task.wait(20)
+			local limit = tonumber(UP.Cfg.emergencyMb) or 0
+			if limit > 0 then
+				local mb = M.MemGuard.CurrentMb()
+				if mb > limit then
+					UP.Log("crash", string.format("emergency ceiling %dMb passed at %.0fMb, sweeping", limit, mb))
+					M.Ram.Sweep(true)
+					task.wait(3)
+					if M.MemGuard.CurrentMb() > limit then
+						UP.Log("crash", "still over after a sweep, rejoining before the client dies")
+						M.Rejoin.Go("emergency memory ceiling")
+					end
+				end
+			end
+		end
+	end)
+end
+
+--// --- 3. refuse to loop forever ---
+-- A rejoin loop was survivable when it died with the process. With the
+-- autoexec switch on it re-arms every launch, so it needs a hard stop.
+
+function M.Crash.PruneRejoins()
+	local window = (tonumber(UP.Cfg.breakerWindowMin) or 10) * 60
+	local now = os.time()
+	local kept = {}
+	if type(UP.Stats.recentRejoins) == "table" then
+		for _, t in ipairs(UP.Stats.recentRejoins) do
+			if type(t) == "number" and (now - t) < window then
+				kept[#kept + 1] = t
+			end
+		end
+	end
+	UP.Stats.recentRejoins = kept
+	return #kept
+end
+
+function M.Crash.RecordRejoin()
+	M.Crash.PruneRejoins()
+	UP.Stats.recentRejoins[#UP.Stats.recentRejoins + 1] = os.time()
+	while #UP.Stats.recentRejoins > 30 do
+		table.remove(UP.Stats.recentRejoins, 1)
+	end
+	pcall(UP.SaveProfile)
+end
+
+-- True means stop. Counts persist in the profile, so the breaker holds
+-- across a rejoin instead of resetting every launch.
+function M.Crash.BreakerTripped()
+	if not UP.Cfg.crashBreaker then return false end
+	if UP.Stats.breakerTripped == true then return true end
+	local recent = M.Crash.PruneRejoins()
+	local maxN = tonumber(UP.Cfg.breakerMax) or 5
+	if maxN > 0 and recent >= maxN then
+		UP.Stats.breakerTripped = true
+		pcall(UP.SaveProfile)
+		UP.Log("crash", string.format(
+			"BREAKER TRIPPED: %d rejoins in %s minutes. Stopping so this does not loop all night. Reset it in the Crash tab.",
+			recent, tostring(UP.Cfg.breakerWindowMin)))
+		return true
+	end
+	return false
+end
+
+function M.Crash.ResetBreaker()
+	UP.Stats.breakerTripped = false
+	UP.Stats.recentRejoins = {}
+	pcall(UP.SaveProfile)
+	UP.Log("crash", "breaker reset")
+end
+
+-- Each consecutive rejoin waits longer, so a server that drops us
+-- instantly is not hit once every ten seconds forever.
+function M.Crash.BackoffSeconds(attempt)
+	local base = tonumber(UP.Cfg.backoffBase) or 10
+	local cap = tonumber(UP.Cfg.backoffMax) or 300
+	if base <= 0 then return 0 end
+	local n = math.max(0, (tonumber(attempt) or 1) - 1)
+	if n > 10 then n = 10 end
+	local wait = base * (2 ^ n)
+	if wait > cap then wait = cap end
+	return math.floor(wait)
+end
+
 --// ---- scheduled restart --------------------------------------------
 
 M.Restart = {running = false}
@@ -1211,6 +1445,9 @@ local function statusText()
 		"Memory     : " .. string.format("%.0f Mb", mb),
 		"Perf mode  : " .. tostring(UP.M.Perf.applied),
 		"Platform   : " .. UP.M.Ram.Platform(),
+		"Crashes    : " .. tostring(UP.Stats.crashes or 0),
+		"Lua heap   : " .. string.format("%.0f Mb", UP.M.Crash.LuaHeapMb()),
+		"Breaker    : " .. (UP.Stats.breakerTripped == true and "TRIPPED - not rejoining" or "ok"),
 		"Stagger    : " .. tostring(UP.M.StaggerOffset()) .. "s",
 		"Store      : " .. (UP.Ready and "ready" or "UNAVAILABLE - nothing will persist"),
 		"Queue hook : " .. (F.queueteleport ~= nil and "yes" or "NO - will not reload after rejoin"),
@@ -1521,6 +1758,103 @@ local function buildUI()
 		end,
 	})
 
+	---- Crash -------------------------------------------------------
+
+	local CrashTab = Window:CreateTab("Crash", 4483362458)
+
+	CrashTab:CreateParagraph({
+		Title = "Staying alive",
+		Content = "The less the client is doing, the less there is to go wrong overnight. Turning the game's own graphics off entirely lives on the RAM tab as 'Stop drawing'.\n\nThe bottom half is about not making things worse: if the game keeps dying, this stops trying rather than restarting it all night.",
+	})
+
+	E.hideRobloxUi = CrashTab:CreateToggle({
+		Name = lbl("Hide the Roblox interface (chat, topbar, backpack)", "Hide Roblox UI"),
+		CurrentValue = UP.Cfg.hideRobloxUi,
+		Callback = function(v)
+			UP.Cfg.hideRobloxUi = v
+			save()
+			local ok = UP.M.Crash.HideRobloxUi(v)
+			if not ok then note("Crash", "Your executor is not allowed to change that", 5) end
+		end,
+	})
+
+	E.killNewEffects = CrashTab:CreateToggle({
+		Name = lbl("Kill particles and effects the moment they appear", "Kill new effects"),
+		CurrentValue = UP.Cfg.killNewEffects,
+		Callback = function(v)
+			UP.Cfg.killNewEffects = v
+			save()
+			UP.M.Crash.KillNewEffects(v)
+		end,
+	})
+
+	E.emergencyMb = numField(CrashTab, {
+		Name = "Rejoin before crashing if memory passes (0 = off)",
+		ShortName = "Panic at",
+		Range = {0, 16000}, Increment = 100, Suffix = "Mb",
+		Current = UP.Cfg.emergencyMb,
+		Callback = function(v) UP.Cfg.emergencyMb = v save() end,
+	})
+
+	E.logErrors = CrashTab:CreateToggle({
+		Name = lbl("Write script errors to the log", "Log errors"),
+		CurrentValue = UP.Cfg.logErrors,
+		Callback = function(v) UP.Cfg.logErrors = v save() end,
+	})
+
+	CrashTab:CreateParagraph({
+		Title = "If it keeps crashing",
+		Content = "With 'Start automatically' on, a crash loop restarts itself every launch. Nothing else here would stop that.\n\nThe breaker counts rejoins across sessions. Too many too fast and it stops and says so, instead of hammering the server all night.",
+	})
+
+	E.crashBreaker = CrashTab:CreateToggle({
+		Name = lbl("Stop trying if it keeps rejoining", "Crash breaker"),
+		CurrentValue = UP.Cfg.crashBreaker,
+		Callback = function(v) UP.Cfg.crashBreaker = v save() end,
+	})
+
+	E.breakerMax = numField(CrashTab, {
+		Name = "Stop after this many rejoins",
+		ShortName = "Stop after",
+		Range = {2, 50}, Increment = 1, Suffix = "rejoins",
+		Current = UP.Cfg.breakerMax,
+		Callback = function(v) UP.Cfg.breakerMax = v save() end,
+	})
+
+	E.breakerWindowMin = numField(CrashTab, {
+		Name = "...within this many minutes",
+		ShortName = "within",
+		Range = {1, 120}, Increment = 1, Suffix = "min",
+		Current = UP.Cfg.breakerWindowMin,
+		Callback = function(v) UP.Cfg.breakerWindowMin = v save() end,
+	})
+
+	E.backoffBase = numField(CrashTab, {
+		Name = "Each retry waits longer, starting at",
+		ShortName = "Backoff from",
+		Range = {0, 120}, Increment = 1, Suffix = "s",
+		Current = UP.Cfg.backoffBase,
+		Callback = function(v) UP.Cfg.backoffBase = v save() end,
+	})
+
+	E.backoffMax = numField(CrashTab, {
+		Name = "...up to a maximum of",
+		ShortName = "up to",
+		Range = {30, 1800}, Increment = 30, Suffix = "s",
+		Current = UP.Cfg.backoffMax,
+		Callback = function(v) UP.Cfg.backoffMax = v save() end,
+	})
+
+	CrashTab:CreateButton({
+		Name = lbl("Reset the breaker and try again", "Reset breaker"),
+		Callback = function()
+			UP.M.Crash.ResetBreaker()
+			UP.M.Rejoin.attempts = 0
+			note("Crash", "Breaker reset. Auto rejoin is live again.", 4)
+			pcall(function() E.status:Set({Title = "Session", Content = statusText()}) end)
+		end,
+	})
+
 	---- Emulator ----------------------------------------------------
 
 	local EmuTab = Window:CreateTab("Emulator", 4483362458)
@@ -1666,6 +2000,15 @@ local function buildUI()
 		pcall(function() E.hideOtherPlayers:Set(UP.Cfg.hideOtherPlayers) end)
 		pcall(function() E.stop3dRendering:Set(UP.Cfg.stop3dRendering) end)
 		pcall(function() E.resweepSeconds:Set(UP.Cfg.resweepSeconds) end)
+		pcall(function() E.hideRobloxUi:Set(UP.Cfg.hideRobloxUi) end)
+		pcall(function() E.killNewEffects:Set(UP.Cfg.killNewEffects) end)
+		pcall(function() E.emergencyMb:Set(UP.Cfg.emergencyMb) end)
+		pcall(function() E.logErrors:Set(UP.Cfg.logErrors) end)
+		pcall(function() E.crashBreaker:Set(UP.Cfg.crashBreaker) end)
+		pcall(function() E.breakerMax:Set(UP.Cfg.breakerMax) end)
+		pcall(function() E.breakerWindowMin:Set(UP.Cfg.breakerWindowMin) end)
+		pcall(function() E.backoffBase:Set(UP.Cfg.backoffBase) end)
+		pcall(function() E.backoffMax:Set(UP.Cfg.backoffMax) end)
 		pcall(function() E.perfMode:Set(UP.Cfg.perfMode) end)
 		pcall(function() E.memGuard:Set(UP.Cfg.memGuard) end)
 		pcall(function() E.memLimitMb:Set(UP.Cfg.memLimitMb) end)
@@ -1730,6 +2073,18 @@ local function boot()
 	UP.M.MemGuard.Start()
 	UP.M.Ram.Sweep(false)
 	UP.M.Ram.StartSweeper()
+
+	-- Order matters: read the breadcrumb from the last session before the
+	-- new one starts overwriting it.
+	UP.M.Crash.DetectPreviousCrash()
+	UP.M.Crash.StartBreadcrumb()
+	UP.M.Crash.StartErrorLog()
+	UP.M.Crash.StartEmergencyGuard()
+	if UP.Cfg.hideRobloxUi then UP.M.Crash.HideRobloxUi(true) end
+	if UP.Cfg.killNewEffects then UP.M.Crash.KillNewEffects(true) end
+	if UP.Stats.breakerTripped == true then
+		UP.Log("crash", "breaker is still tripped from a previous session - auto rejoin is held")
+	end
 	UP.M.Restart.Start()
 	UP.M.Sync.Start()
 

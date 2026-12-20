@@ -100,6 +100,36 @@ window you are not watching.
 Nothing here can force Roblox to release memory. It can only stop it
 holding things it does not need.
 
+### Crash
+Keeping the window alive overnight, and not making things worse when it
+is not.
+
+- **Hide the Roblox interface** — chat, topbar, backpack and playerlist
+  are rendered UI an unattended window has no use for.
+- **Kill new effects** — the RAM sweep runs on a timer, so effects that
+  spawn in between are drawn until the next one. This catches them as
+  they appear.
+- **Panic at** — rejoin *before* the client dies. It sweeps first and
+  only rejoins if that was not enough. `0` turns it off.
+- **Log errors** — script errors go to the log file, so a crash leaves a
+  trail.
+
+Turning the graphics off entirely is on the RAM tab as **Stop drawing**.
+
+**If it keeps crashing.** With *Start automatically* on, a crash loop
+restarts itself every launch and nothing else here would stop it. The
+breaker counts rejoins across sessions — too many too fast and it stops
+and says so, rather than hammering the server all night.
+
+- **Stop after / within** — how many rejoins in how many minutes trips it.
+  Five in ten minutes by default.
+- **Backoff** — each retry waits longer than the last, 10 seconds
+  doubling up to five minutes, so a bad server is not hit on a loop.
+- **Reset breaker** — clears it and starts trying again.
+
+The Status tab shows `Breaker: TRIPPED` when it has stopped, and counts
+how many times the client died without warning.
+
 ### Emulator
 For MuMu, LDPlayer, BlueStacks and friends.
 
