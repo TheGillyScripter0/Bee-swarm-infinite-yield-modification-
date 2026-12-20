@@ -80,6 +80,44 @@ Use **potato** if you run several windows at once.
 - **FPS cap** — lower is lighter. 30 is fine for AFK.
 - **Memory guard** — rejoin if the game eats too much memory.
 
+### RAM
+Cuts how much memory the game holds. Safe to turn all of it on for a
+window you are not watching.
+
+- **Background preset** — one button: potato graphics, 20 fps, textures
+  and sounds gone.
+- **Unload textures / Remove sounds / Low mesh detail / No terrain grass**
+  — each one individually.
+- **Remove other players** — saves the most in a busy server. Only
+  affects your own view. Turn it off if anything you run needs to see
+  other players.
+- **Stop drawing** — the screen goes black, the game keeps running. Not
+  all executors are allowed to do this; it tells you if yours is not.
+- **Sweep every** — new scenery loads as you move, so it sweeps again on
+  a timer.
+- **Sweep now** — shows memory before and after.
+
+Nothing here can force Roblox to release memory. It can only stop it
+holding things it does not need.
+
+### Emulator
+For MuMu, LDPlayer, BlueStacks and friends.
+
+This script runs inside Roblox, so it **cannot change your emulator's
+settings**. The tab shows MuMu's own recommended numbers so you can set
+them in MuMu yourself, and gives you one button that sets up the in-game
+side.
+
+Per instance MuMu suggests starting at **2 CPU cores and 2048 MB**, then
+adjusting. Their multi-instance FAQ wants at least **8 GB system RAM plus
+an SSD**, with **virtualisation (VT-x / AMD-V) on in your BIOS** — without
+that every instance is slow whatever else you do. Their performance page
+also lists **Audio → Close system sound** as a CPU saving.
+
+Rule of thumb for how many windows fit: leave about 4 GB for Windows,
+divide the rest by what you gave each instance. Going over is worse than
+running fewer windows — the host swaps to disk and they all crawl.
+
 ### Schedule
 - **Restart every few hours** — rejoining now and then clears out what the
   game piles up. 6 hours is a good starting point.

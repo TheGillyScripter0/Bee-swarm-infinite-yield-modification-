@@ -1,5 +1,5 @@
 --[[
-	BSW Uptime V1.07
+	BSW Uptime V1.08
 	24/7 AFK stability companion for Bee Swarm Simulator.
 
 	Runs ALONGSIDE Atlas. Atlas drives progression; this script does not
@@ -20,7 +20,7 @@ if _G.BSW_UPTIME_RUNNING and not _G.BSW_UPTIME_DEBUG then
 end
 _G.BSW_UPTIME_RUNNING = true
 
-local VERSION = "1.07"
+local VERSION = "1.08"
 
 --// ---- EDIT THIS ONE LINE IN YOUR HOSTED COPY -----------------------
 -- The raw URL this file is served from. It is queued through
@@ -121,6 +121,14 @@ UP.Defaults = {
 	perfMode = "off",
 	fpsCap = 60,
 
+	unloadTextures = false,
+	stripSounds = false,
+	hideOtherPlayers = false,
+	lowMeshDetail = false,
+	noTerrainDecoration = false,
+	stop3dRendering = false,
+	resweepSeconds = 120,
+
 	memGuard = false,
 	memLimitMb = 4000,
 
@@ -143,6 +151,13 @@ UP.SharedKeys = {
 	rejoinMaxRetries = true,
 	perfMode = true,
 	fpsCap = true,
+	unloadTextures = true,
+	stripSounds = true,
+	hideOtherPlayers = true,
+	lowMeshDetail = true,
+	noTerrainDecoration = true,
+	stop3dRendering = true,
+	resweepSeconds = true,
 	memGuard = true,
 	memLimitMb = true,
 	scheduledRestart = true,
@@ -826,6 +841,186 @@ function M.Perf.Apply(mode)
 	UP.Log("perf", "applied performance mode: " .. tostring(mode))
 end
 
+--// ---- RAM reduction -------------------------------------------------
+-- What a script can actually free inside its own client. Roblox's Luau
+-- only allows collectgarbage("count"), so there is no "clear memory"
+-- button here - nothing can force a collection. What works is giving the
+-- engine less to hold: textures, sounds, other players' meshes.
+-- New content streams in as you move, so a sweep repeats on a timer.
+
+M.Ram = {sweeping = false, lastSweep = 0, freed = {}}
+
+function M.Ram.Platform()
+	local p = nil
+	pcall(function() p = UserInputService:GetPlatform() end)
+	if p == nil then return "unknown" end
+	return tostring(p):gsub("^Enum%.Platform%.", "")
+end
+
+-- Android inside an emulator still reports as Android, so this is a hint
+-- about which defaults suit, never a claim about the host machine.
+function M.Ram.LooksMobile()
+	local p = M.Ram.Platform()
+	return p == "Android" or p == "IOS"
+end
+
+function M.Ram.StripTextures(root)
+	local n = 0
+	pcall(function()
+		for _, obj in ipairs(root:GetDescendants()) do
+			if obj:IsA("MeshPart") and obj.TextureID ~= "" then
+				obj.TextureID = ""
+				n = n + 1
+			elseif obj:IsA("SurfaceAppearance") then
+				obj:Destroy()
+				n = n + 1
+			elseif obj:IsA("Decal") or obj:IsA("Texture") then
+				obj.Transparency = 1
+				n = n + 1
+			end
+		end
+	end)
+	return n
+end
+
+function M.Ram.StripSounds()
+	local n = 0
+	pcall(function()
+		for _, svc in ipairs({Workspace, game:GetService("SoundService")}) do
+			for _, obj in ipairs(svc:GetDescendants()) do
+				if obj:IsA("Sound") then
+					obj:Stop()
+					obj:Destroy()
+					n = n + 1
+				end
+			end
+		end
+	end)
+	return n
+end
+
+function M.Ram.LowMeshDetail(root)
+	local n = 0
+	pcall(function()
+		for _, obj in ipairs(root:GetDescendants()) do
+			if obj:IsA("MeshPart") and obj.RenderFidelity ~= Enum.RenderFidelity.Performance then
+				obj.RenderFidelity = Enum.RenderFidelity.Performance
+				n = n + 1
+			end
+		end
+	end)
+	return n
+end
+
+-- Other players' characters are meshes, textures and animations this
+-- client is holding for no benefit while farming. Off by default: if
+-- anything you run reads other players, this takes it away.
+function M.Ram.HideOtherPlayers()
+	local n = 0
+	pcall(function()
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer and plr.Character ~= nil then
+				plr.Character:Destroy()
+				n = n + 1
+			end
+		end
+	end)
+	return n
+end
+
+function M.Ram.TerrainDecoration(off)
+	local ok = pcall(function()
+		Workspace.Terrain.Decoration = not off
+	end)
+	return ok
+end
+
+-- Security-locked on a normal client. Some executors run with enough
+-- identity for it, most do not, so the result is reported rather than
+-- assumed.
+function M.Ram.Set3d(enabled)
+	local ok = pcall(function()
+		RunService:Set3dRenderingEnabled(enabled)
+	end)
+	return ok
+end
+
+function M.Ram.Sweep(manual)
+	local before = M.MemGuard.CurrentMb()
+	local counts = {}
+
+	if UP.Cfg.unloadTextures then
+		counts.textures = M.Ram.StripTextures(Workspace)
+	end
+	if UP.Cfg.stripSounds then
+		counts.sounds = M.Ram.StripSounds()
+	end
+	if UP.Cfg.lowMeshDetail then
+		counts.meshes = M.Ram.LowMeshDetail(Workspace)
+	end
+	if UP.Cfg.hideOtherPlayers then
+		counts.players = M.Ram.HideOtherPlayers()
+	end
+	if UP.Cfg.noTerrainDecoration then
+		M.Ram.TerrainDecoration(true)
+	end
+	if UP.Cfg.stop3dRendering then
+		counts.render3d = M.Ram.Set3d(false)
+	end
+
+	M.Ram.lastSweep = os.time()
+	M.Ram.freed = counts
+
+	local after = M.MemGuard.CurrentMb()
+	local parts = {}
+	for k, v in pairs(counts) do
+		parts[#parts + 1] = k .. "=" .. tostring(v)
+	end
+	table.sort(parts)
+	if #parts > 0 or manual then
+		UP.Log("ram", string.format("sweep %s  %.0fMb -> %.0fMb",
+			(#parts > 0 and table.concat(parts, " ") or "nothing enabled"), before, after))
+	end
+	return before, after
+end
+
+function M.Ram.StartSweeper()
+	if M.Ram.sweeping then return end
+	M.Ram.sweeping = true
+	task.spawn(function()
+		while M.Ram.sweeping do
+			local every = tonumber(UP.Cfg.resweepSeconds) or 120
+			if every <= 0 then
+				task.wait(10)
+			else
+				task.wait(every)
+				pcall(M.Ram.Sweep, false)
+			end
+		end
+	end)
+end
+
+function M.Ram.StopSweeper()
+	M.Ram.sweeping = false
+end
+
+-- One button for a window you are not looking at.
+function M.Ram.ApplyEmulatorPreset()
+	UP.Cfg.perfMode = "potato"
+	UP.Cfg.fpsCap = 20
+	UP.Cfg.unloadTextures = true
+	UP.Cfg.stripSounds = true
+	UP.Cfg.lowMeshDetail = true
+	UP.Cfg.noTerrainDecoration = true
+	UP.Cfg.resweepSeconds = 120
+	UP.Cfg.memGuard = true
+	UP.Save()
+	M.Perf.Apply("potato")
+	if F.setfpscap ~= nil then pcall(F.setfpscap, 20) end
+	M.Ram.Sweep(true)
+	UP.Log("ram", "applied the background-window preset")
+end
+
 --// ---- memory guard -------------------------------------------------
 
 M.MemGuard = {running = false, lastMb = 0}
@@ -1015,6 +1210,7 @@ local function statusText()
 		"AFK pokes  : " .. tostring(UP.Stats.afkPokes or 0),
 		"Memory     : " .. string.format("%.0f Mb", mb),
 		"Perf mode  : " .. tostring(UP.M.Perf.applied),
+		"Platform   : " .. UP.M.Ram.Platform(),
 		"Stagger    : " .. tostring(UP.M.StaggerOffset()) .. "s",
 		"Store      : " .. (UP.Ready and "ready" or "UNAVAILABLE - nothing will persist"),
 		"Queue hook : " .. (F.queueteleport ~= nil and "yes" or "NO - will not reload after rejoin"),
@@ -1235,6 +1431,129 @@ local function buildUI()
 		end,
 	})
 
+	---- RAM ---------------------------------------------------------
+
+	local RamTab = Window:CreateTab("RAM", 4483362458)
+
+	RamTab:CreateParagraph({
+		Title = "Using less memory",
+		Content = "These give the game less to hold onto. Safe to turn all of them on for a window you are not looking at.\n\nNew scenery loads as you move around, so a sweep runs again on a timer. Nothing here can force Roblox to release memory - it can only stop it holding things it does not need.",
+	})
+
+	RamTab:CreateButton({
+		Name = lbl("Set everything for a background window", "Background preset"),
+		Callback = function()
+			UP.M.Ram.ApplyEmulatorPreset()
+			note("RAM", "potato graphics, 20 fps, textures and sounds off", 5)
+			if UP.OnSharedChange ~= nil then pcall(UP.OnSharedChange) end
+		end,
+	})
+
+	E.unloadTextures = RamTab:CreateToggle({
+		Name = lbl("Unload textures", "Unload textures"),
+		CurrentValue = UP.Cfg.unloadTextures,
+		Callback = function(v) UP.Cfg.unloadTextures = v save() if v then UP.M.Ram.Sweep(true) end end,
+	})
+
+	E.stripSounds = RamTab:CreateToggle({
+		Name = lbl("Remove sounds instead of muting", "Remove sounds"),
+		CurrentValue = UP.Cfg.stripSounds,
+		Callback = function(v) UP.Cfg.stripSounds = v save() if v then UP.M.Ram.Sweep(true) end end,
+	})
+
+	E.lowMeshDetail = RamTab:CreateToggle({
+		Name = lbl("Lowest detail on 3D models", "Low mesh detail"),
+		CurrentValue = UP.Cfg.lowMeshDetail,
+		Callback = function(v) UP.Cfg.lowMeshDetail = v save() if v then UP.M.Ram.Sweep(true) end end,
+	})
+
+	E.noTerrainDecoration = RamTab:CreateToggle({
+		Name = lbl("Turn off grass and terrain decoration", "No terrain grass"),
+		CurrentValue = UP.Cfg.noTerrainDecoration,
+		Callback = function(v) UP.Cfg.noTerrainDecoration = v save() if v then UP.M.Ram.Sweep(true) end end,
+	})
+
+	E.hideOtherPlayers = RamTab:CreateToggle({
+		Name = lbl("Remove other players (saves the most, read the note)", "Remove other players"),
+		CurrentValue = UP.Cfg.hideOtherPlayers,
+		Callback = function(v)
+			UP.Cfg.hideOtherPlayers = v
+			save()
+			if v then
+				note("RAM", "Other players removed from your view only. Turn off if Atlas needs them.", 7)
+				UP.M.Ram.Sweep(true)
+			end
+		end,
+	})
+
+	E.stop3dRendering = RamTab:CreateToggle({
+		Name = lbl("Stop drawing the game entirely", "Stop drawing"),
+		CurrentValue = UP.Cfg.stop3dRendering,
+		Callback = function(v)
+			UP.Cfg.stop3dRendering = v
+			save()
+			local worked = UP.M.Ram.Set3d(not v)
+			if v and not worked then
+				note("RAM", "Your executor is not allowed to do this one. Everything else still works.", 7)
+				UP.Cfg.stop3dRendering = false
+				save()
+				pcall(function() E.stop3dRendering:Set(false) end)
+			elseif v then
+				note("RAM", "Screen goes black. The game keeps running. Turn off to see it again.", 7)
+			end
+		end,
+	})
+
+	E.resweepSeconds = numField(RamTab, {
+		Name = "Sweep again every",
+		ShortName = "Sweep every",
+		Range = {0, 900}, Increment = 10, Suffix = "s",
+		Current = UP.Cfg.resweepSeconds,
+		Callback = function(v) UP.Cfg.resweepSeconds = v save() end,
+	})
+
+	RamTab:CreateButton({
+		Name = "Sweep now",
+		Callback = function()
+			local before, after = UP.M.Ram.Sweep(true)
+			note("RAM", string.format("%.0f Mb -> %.0f Mb", before, after), 5)
+			pcall(function() E.status:Set({Title = "Session", Content = statusText()}) end)
+		end,
+	})
+
+	---- Emulator ----------------------------------------------------
+
+	local EmuTab = Window:CreateTab("Emulator", 4483362458)
+
+	EmuTab:CreateParagraph({
+		Title = "Running on MuMu or another emulator",
+		Content = "This script runs inside Roblox, so it cannot change your emulator's settings. The numbers below are MuMu's own recommendations - you set them in MuMu, not here.\n\nWhat this tab can do is press the right in-game buttons for you.",
+	})
+
+	EmuTab:CreateButton({
+		Name = lbl("Set this window up for an emulator", "Apply emulator preset"),
+		Callback = function()
+			UP.M.Ram.ApplyEmulatorPreset()
+			note("Emulator", "Applied. Now set the MuMu numbers below in MuMu itself.", 6)
+			if UP.OnSharedChange ~= nil then pcall(UP.OnSharedChange) end
+		end,
+	})
+
+	EmuTab:CreateParagraph({
+		Title = "In MuMu Multi-instance Manager",
+		Content = "Per instance, MuMu's own guide says to start at 2 CPU cores and 2048 MB memory, then adjust to your PC.\n\nTheir multi-instance FAQ wants at least 8 GB system RAM plus an SSD, and virtualisation (VT-x or AMD-V) switched on in your BIOS. Without VT on, every instance is slow no matter what you set here.",
+	})
+
+	EmuTab:CreateParagraph({
+		Title = "Also in MuMu settings",
+		Content = "Audio - 'Close system sound'. MuMu's own performance page lists this as a CPU saving.\n\nLower the resolution and the frame rate limit per instance too. A window you never look at does not need 1080p or 60 fps.",
+	})
+
+	EmuTab:CreateParagraph({
+		Title = "Rough maths",
+		Content = "Work out how many instances fit before you start them: leave about 4 GB for Windows, then divide what is left by the memory you gave each instance.\n\nGoing over is worse than running fewer windows - the host starts swapping to disk and every instance crawls.",
+	})
+
 	---- Schedule ----------------------------------------------------
 
 	local SchedTab = Window:CreateTab("Schedule", 4483362458)
@@ -1340,6 +1659,14 @@ local function buildUI()
 		pcall(function() E.rejoinDelay:Set(UP.Cfg.rejoinDelay) end)
 		pcall(function() E.rejoinMaxRetries:Set(UP.Cfg.rejoinMaxRetries) end)
 		pcall(function() E.fpsCap:Set(UP.Cfg.fpsCap) end)
+		pcall(function() E.unloadTextures:Set(UP.Cfg.unloadTextures) end)
+		pcall(function() E.stripSounds:Set(UP.Cfg.stripSounds) end)
+		pcall(function() E.lowMeshDetail:Set(UP.Cfg.lowMeshDetail) end)
+		pcall(function() E.noTerrainDecoration:Set(UP.Cfg.noTerrainDecoration) end)
+		pcall(function() E.hideOtherPlayers:Set(UP.Cfg.hideOtherPlayers) end)
+		pcall(function() E.stop3dRendering:Set(UP.Cfg.stop3dRendering) end)
+		pcall(function() E.resweepSeconds:Set(UP.Cfg.resweepSeconds) end)
+		pcall(function() E.perfMode:Set(UP.Cfg.perfMode) end)
 		pcall(function() E.memGuard:Set(UP.Cfg.memGuard) end)
 		pcall(function() E.memLimitMb:Set(UP.Cfg.memLimitMb) end)
 		pcall(function() E.scheduledRestart:Set(UP.Cfg.scheduledRestart) end)
@@ -1401,6 +1728,8 @@ local function boot()
 	if UP.Cfg.antiAfk then UP.M.AntiAfk.Start() end
 	UP.M.Disconnect.Start()
 	UP.M.MemGuard.Start()
+	UP.M.Ram.Sweep(false)
+	UP.M.Ram.StartSweeper()
 	UP.M.Restart.Start()
 	UP.M.Sync.Start()
 
