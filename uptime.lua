@@ -1,5 +1,5 @@
 --[[
-	Uptime V1.11
+	Uptime V1.12
 	24/7 AFK stability companion. Works in any Roblox game.
 
 	Runs ALONGSIDE whatever script actually plays the game. This one does
@@ -20,7 +20,7 @@ if _G.UPTIME_RUNNING and not _G.UPTIME_DEBUG then
 end
 _G.UPTIME_RUNNING = true
 
-local VERSION = "1.11"
+local VERSION = "1.12"
 
 --// ---- EDIT THIS ONE LINE IN YOUR HOSTED COPY -----------------------
 -- The raw URL this file is served from. It is queued through
@@ -253,6 +253,19 @@ function UP.Encode(tbl)
 	return nil
 end
 
+-- Cheap content fingerprint. Not a hash in any serious sense, just
+-- enough to notice that a table changed without re-encoding and
+-- comparing whole strings every 30 seconds.
+function UP.Signature(raw)
+	if type(raw) ~= "string" then return "" end
+	local sum = 0
+	local len = #raw
+	for i = 1, len, 7 do
+		sum = (sum + string.byte(raw, i)) % 2147483647
+	end
+	return tostring(len) .. ":" .. tostring(sum)
+end
+
 function UP.EnsureFolders()
 	if F.makefolder == nil or F.isfolder == nil then return false end
 	local ok = pcall(function()
@@ -436,9 +449,48 @@ function UP.PullShared()
 	return changed
 end
 
+UP.LastSaved = 0
+UP.LastSig = ""
+
+-- Cheap fingerprint of the live settings. The autosave loop compares it
+-- rather than writing every 30 seconds whether anything changed or not.
+function UP.ConfigSignature()
+	local raw = UP.Encode(UP.Cfg)
+	if raw == nil then return "" end
+	return UP.Signature(raw)
+end
+
 function UP.Save()
 	UP.SaveProfile()
 	UP.FlushShared()
+	UP.LastSaved = os.time()
+	UP.LastSig = UP.ConfigSignature()
+end
+
+-- Safety net. Every control already saves on change, but Rayfield's text
+-- boxes only fire when focus leaves them: type a URL, rejoin without
+-- clicking away, and the value was never committed. This catches that
+-- and anything else a callback misses.
+function UP.StartAutosave()
+	if UP.autosaving then return end
+	UP.autosaving = true
+	task.spawn(function()
+		while UP.autosaving do
+			task.wait(30)
+			if UP.Ready then
+				local sig = UP.ConfigSignature()
+				if sig ~= "" and sig ~= UP.LastSig then
+					UP.Save()
+					UP.Log("save", "settings changed outside a control, saved")
+				end
+			end
+		end
+	end)
+end
+
+function UP.SinceSaved()
+	if UP.LastSaved == 0 then return -1 end
+	return os.time() - UP.LastSaved
 end
 
 --// ---- logging -----------------------------------------------------
@@ -2316,6 +2368,20 @@ local function buildUI()
 		Callback = function(v) UP.Cfg.logEnabled = v save() end,
 	})
 
+	InstTab:CreateParagraph({
+		Title = "Saving",
+		Content = "Settings save by themselves the moment you change them, and again every 30 seconds as a backstop.\n\nOne thing to know: a text box only counts once you click away from it. If you type something and rejoin straight away without clicking off, press Save now first.",
+	})
+
+	InstTab:CreateButton({
+		Name = lbl("Save now", "Save now"),
+		Callback = function()
+			UP.Save()
+			note("Settings", UP.Ready and "Saved" or "Cannot save - your executor has no file access", 4)
+			pcall(function() E.status:Set({Title = "Session", Content = statusText()}) end)
+		end,
+	})
+
 	InstTab:CreateButton({
 		Name = lbl("Push my settings to my other windows", "Push settings"),
 		Callback = function()
@@ -2432,7 +2498,8 @@ local function boot()
 	end
 
 	UP.Stats.lastBoot = os.time()
-	pcall(UP.SaveProfile)
+	pcall(UP.Save)
+	UP.StartAutosave()
 
 	UP.M.Perf.Apply(UP.Cfg.perfMode)
 

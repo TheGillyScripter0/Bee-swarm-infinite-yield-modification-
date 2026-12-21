@@ -171,10 +171,20 @@ running fewer windows — the host swaps to disk and they all crawl.
 
 ### Instance
 - **Label** — a name for this window so you can tell them apart.
+- **Save now** — settings already save the moment you change them, and
+  again every 30 seconds as a backstop. The one case that needs this
+  button: a text box only counts once you click away from it, so if you
+  type something and rejoin straight away, press this first.
 - **Push settings / Pull settings** — copy settings between your windows.
 - **Save a log** — writes what happened to a file.
 
 ---
+
+## Saving
+
+Everything saves automatically. Every control writes the moment you
+change it, there is a 30 second backstop for anything a control misses,
+and the Status tab shows how long ago the last save happened.
 
 ## Where settings are saved
 
