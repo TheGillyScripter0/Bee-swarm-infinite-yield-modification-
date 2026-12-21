@@ -1,14 +1,13 @@
-# Bee Swarm AFK Tool
+# Uptime — universal AFK keeper for Roblox
 
-A small tool that keeps Bee Swarm Simulator running while you are away.
+Keeps a Roblox session alive while you are away. **Works in any game.**
 
-**It does not play the game.** Atlas does that. This sits alongside Atlas
-and makes sure the game is still running an hour later — and eight hours
-later.
+It does not play the game. Whatever script you use for that still does
+the playing; this one stops you getting kicked for idling, puts you back
+in after a disconnect or a crash, waits out an internet outage, and keeps
+several windows from overwriting each other's settings.
 
 Free to use and share.
-
----
 
 ## Setup
 
@@ -20,11 +19,11 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/TheGillyScripter0/Bee
 
 A menu opens. Every tab explains itself at the top.
 
-**2. Go to the Uptime tab and paste your Atlas URL** into the box.
+**2. If you run another script that plays the game**, paste its loadstring
+URL into the box on the Uptime tab.
 
-That is the loadstring link you normally use for Atlas. The tool needs it
-so it can start Atlas again after a rejoin - otherwise you come back to an
-empty game with nothing running.
+The tool restarts it after a rejoin - otherwise you come back to an empty
+game with nothing running. Leave it blank if you only want this tool.
 
 **3. Turn on "Start automatically"** on the same tab if you want it to
 run every time you open Roblox.
@@ -59,9 +58,16 @@ Keeps you in the game.
   executor's autoexec folder so this runs every time you join, even after
   a crash or restarting Roblox. Switch it off and the file is removed.
   If it cannot turn on it tells you why.
-- **Atlas URL** — paste your Atlas link here. Used to start Atlas again
-  after a rejoin.
-- **Start Atlas now** / **Rejoin now** — buttons to test both.
+- **Wait out outages** — if your internet drops, the tool waits for it to
+  come back instead of burning retries. Waiting never trips the crash
+  breaker, so the window returns whenever your connection does, minutes
+  or hours later. **Leave this on.**
+- **Check every / Wait at most** — how often it tests the connection, and
+  whether to ever give up. `0` means wait forever, which is usually right.
+- **Test connection** — checks right now and tells you.
+- **Script URL** — your other script's loadstring link. Restarted after a
+  rejoin.
+- **Start script now** / **Rejoin now** — buttons to test both.
 
 You do **not** need the switch for ordinary rejoins or server shutdowns -
 the tool already brings itself and Atlas back on its own. The switch is
@@ -163,7 +169,7 @@ running fewer windows — the host swaps to disk and they all crawl.
 
 ## Where settings are saved
 
-In a `bsw_uptime` folder next to your executor. One file per Roblox
+In a `uptime` folder next to your executor. One file per Roblox
 account, so running ten windows does not make them overwrite each other.
 
 ---
@@ -171,8 +177,9 @@ account, so running ten windows does not make them overwrite each other.
 ## Also in this repo
 
 `Infinite yield modified v1.00` — a copy of Infinite Yield with its
-settings fixed to work across several windows. Only load it if you also
-want Infinite Yield's admin commands. Not needed for the AFK tool.
+settings fixed to work across several windows, originally built for Bee
+Swarm Simulator. Only load it if you want Infinite Yield's admin
+commands. Not needed for the AFK tool.
 
 ```lua
 loadstring(game:HttpGet("https://raw.githubusercontent.com/TheGillyScripter0/Bee-swarm-infinite-yield-modification-/main/Infinite%20yield%20modified%20v1.00"))()

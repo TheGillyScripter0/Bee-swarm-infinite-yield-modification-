@@ -1,32 +1,32 @@
 --[[
-	BSW Uptime V1.09
-	24/7 AFK stability companion for Bee Swarm Simulator.
+	Uptime V1.10
+	24/7 AFK stability companion. Works in any Roblox game.
 
-	Runs ALONGSIDE Atlas. Atlas drives progression; this script does not
-	farm, convert, move or play. It keeps the session alive and puts it
-	back when it falls over.
+	Runs ALONGSIDE whatever script actually plays the game. This one does
+	not play: it keeps the session alive, puts it back after a disconnect
+	or a crash, and waits out an internet outage instead of giving up.
 
 	Rayfield Interface Suite by Sirius, Apache License 2.0
 	https://github.com/SiriusSoftwareLtd/Rayfield
 
 	Every value is stored per Roblox account under
-	bsw_uptime/profiles/<UserId>.json, with shared settings merged on
+	uptime/profiles/<UserId>.json, with shared settings merged on
 	write, so parallel windows do not overwrite each other.
 --]]
 
-if _G.BSW_UPTIME_RUNNING and not _G.BSW_UPTIME_DEBUG then
-	warn("[BSW Uptime] already running in this session")
+if _G.UPTIME_RUNNING and not _G.UPTIME_DEBUG then
+	warn("[Uptime] already running in this session")
 	return
 end
-_G.BSW_UPTIME_RUNNING = true
+_G.UPTIME_RUNNING = true
 
-local VERSION = "1.09"
+local VERSION = "1.10"
 
 --// ---- EDIT THIS ONE LINE IN YOUR HOSTED COPY -----------------------
 -- The raw URL this file is served from. It is queued through
 -- queue_on_teleport so the script reloads itself after a rejoin.
 -- Leave it empty and a rejoined window comes back with nothing loaded.
--- _G.BSW_UPTIME_SELF_URL, if set before this script runs, wins over it.
+-- _G.UPTIME_SELF_URL, if set before this script runs, wins over it.
 local SELF_URL = "https://raw.githubusercontent.com/TheGillyScripter0/Bee-swarm-infinite-yield-modification-/main/uptime.lua"
 --// -------------------------------------------------------------------
 
@@ -86,11 +86,12 @@ end
 
 local UP = {}
 UP.Version = VERSION
-UP.Root = "bsw_uptime"
-UP.ProfileDir = "bsw_uptime/profiles"
-UP.LogDir = "bsw_uptime/logs"
-UP.SharedPath = "bsw_uptime/profiles/shared.json"
-UP.LockPath = "bsw_uptime/profiles/.lock"
+UP.Root = "uptime"
+UP.ProfileDir = "uptime/profiles"
+UP.LogDir = "uptime/logs"
+UP.SharedPath = "uptime/profiles/shared.json"
+UP.LockPath = "uptime/profiles/.lock"
+UP.LegacyRoot = "bsw_uptime"
 UP.LockStaleSeconds = 10
 UP.Ready = false
 UP.StartClock = os.time()
@@ -116,7 +117,7 @@ UP.Defaults = {
 	rejoinMode = "same",
 	rejoinMaxRetries = 0,
 
-	atlasLoader = "",
+	companionLoader = "",
 
 	perfMode = "off",
 	fpsCap = 60,
@@ -132,6 +133,10 @@ UP.Defaults = {
 	hideRobloxUi = false,
 	killNewEffects = false,
 	emergencyMb = 0,
+	checkInternet = true,
+	netProbeUrl = "https://www.gstatic.com/generate_204",
+	netProbeSeconds = 15,
+	netMaxWaitMin = 0,
 	logErrors = true,
 	crashBreaker = true,
 	breakerMax = 5,
@@ -171,6 +176,10 @@ UP.SharedKeys = {
 	hideRobloxUi = true,
 	killNewEffects = true,
 	emergencyMb = true,
+	checkInternet = true,
+	netProbeUrl = true,
+	netProbeSeconds = true,
+	netMaxWaitMin = true,
 	logErrors = true,
 	crashBreaker = true,
 	breakerMax = true,
@@ -307,9 +316,35 @@ function UP.ReleaseLock()
 	UP.LockTag = nil
 end
 
+-- One-time carry-over from the old folder name. Reads the old per-account
+-- file if the new one does not exist yet, so nobody loses their settings
+-- to a rename.
+function UP.MigrateLegacy()
+	if not canFile() then return false end
+	local already = false
+	pcall(function() already = F.isfile(UP.ProfilePath) end)
+	if already then return false end
+	local oldProfile = UP.LegacyRoot .. "/profiles/" .. UP.InstanceId .. ".json"
+	local raw = UP.ReadRaw(oldProfile)
+	if raw == nil then return false end
+	UP.WriteRaw(UP.ProfilePath, raw)
+	local oldShared = UP.ReadRaw(UP.LegacyRoot .. "/profiles/shared.json")
+	if oldShared ~= nil then
+		local haveShared = false
+		pcall(function() haveShared = F.isfile(UP.SharedPath) end)
+		if not haveShared then UP.WriteRaw(UP.SharedPath, oldShared) end
+	end
+	return true
+end
+
 function UP.LoadProfile()
 	local json = UP.Decode(UP.ReadRaw(UP.ProfilePath))
 	if type(json) ~= "table" then json = {} end
+	-- old key name, kept so an upgrade does not blank the loader URL
+	if type(json.Config) == "table" and json.Config.companionLoader == nil
+		and type(json.Config.atlasLoader) == "string" then
+		json.Config.companionLoader = json.Config.atlasLoader
+	end
 	UP.Cfg = UP.Normalize(json.Config)
 	UP.Stats = type(json.Stats) == "table" and json.Stats or {
 		rejoins = 0,
@@ -331,7 +366,7 @@ end
 function UP.SaveProfile()
 	if F.writefile == nil then return false end
 	local payload = {
-		Tool = "BSW-Uptime",
+		Tool = "Uptime",
 		Version = VERSION,
 		InstanceId = UP.InstanceId,
 		Config = UP.Cfg,
@@ -406,7 +441,7 @@ function UP.Log(kind, text)
 	if #UP.Events > 60 then
 		table.remove(UP.Events, 1)
 	end
-	print("[BSW Uptime] " .. line)
+	print("[Uptime] " .. line)
 	if UP.Cfg ~= nil and UP.Cfg.logEnabled and canFile() then
 		if F.appendfile ~= nil then
 			pcall(F.appendfile, UP.LogPath, line .. "\n")
@@ -523,9 +558,9 @@ function M.Rejoin.QueueSelf()
 		UP.Log("rejoin", "no queue_on_teleport on this executor, script will NOT auto-reload after rejoin")
 		return false
 	end
-	local loader = UP.Cfg.atlasLoader
+	local loader = UP.Cfg.companionLoader
 	local chunks = {}
-	local selfUrl = _G.BSW_UPTIME_SELF_URL
+	local selfUrl = _G.UPTIME_SELF_URL
 	if type(selfUrl) ~= "string" or selfUrl == "" then selfUrl = SELF_URL end
 	if type(selfUrl) == "string" and selfUrl ~= "" then
 		chunks[#chunks + 1] = string.format(
@@ -535,7 +570,7 @@ function M.Rejoin.QueueSelf()
 		chunks[#chunks + 1] = string.format("task.wait(5) loadstring(game:HttpGet(%q))()", loader)
 	end
 	if #chunks == 0 then
-		UP.Log("rejoin", "nothing queued: set SELF_URL at the top of this file, and the Atlas URL in the Uptime tab")
+		UP.Log("rejoin", "nothing queued: set SELF_URL at the top of this file, and the companion URL in the Uptime tab")
 		return false
 	end
 	local ok = pcall(F.queueteleport, table.concat(chunks, "\n"))
@@ -586,30 +621,53 @@ function M.Rejoin.Go(reason)
 		UP.Log("rejoin", "retry cap of " .. tostring(cap) .. " reached, staying down")
 		return
 	end
-	-- Counts persist in the profile, so this holds across a rejoin rather
-	-- than resetting every launch the way an in-memory counter would.
-	if M.Crash.BreakerTripped() then
-		UP.Log("rejoin", "breaker is tripped, not rejoining. Reset it in the Crash tab.")
-		return
-	end
 	M.Rejoin.inFlight = true
-	M.Rejoin.attempts = M.Rejoin.attempts + 1
-	UP.Stats.rejoins = (UP.Stats.rejoins or 0) + 1
-	M.Crash.RecordRejoin()
-
-	-- Whichever is longer: the delay you set, or the backoff for how many
-	-- times we have already tried.
-	local base = tonumber(UP.Cfg.rejoinDelay) or 10
-	local backoff = M.Crash.BackoffSeconds(M.Rejoin.attempts)
-	local wait = math.max(base, backoff) + M.StaggerOffset()
-	UP.Log("rejoin", string.format("reason=%s attempt=%d backoff=%ds waiting %ds",
-		tostring(reason), M.Rejoin.attempts, backoff, wait))
 
 	task.spawn(function()
+		-- An outage parks here, for hours if it has to. Nothing below runs
+		-- until the connection is back, so waiting costs no retries and
+		-- never trips the breaker. This is the whole difference between
+		-- "the internet went out" and "this game keeps crashing".
+		if UP.Cfg.checkInternet then
+			local back = M.Net.WaitForInternet()
+			if not back then
+				UP.Log("rejoin", "still offline at the maximum wait, giving up on this attempt")
+				M.Rejoin.inFlight = false
+				return
+			end
+		end
+
+		-- Only now is this a real attempt, so only now does it count.
+		if M.Crash.BreakerTripped() then
+			UP.Log("rejoin", "breaker is tripped, not rejoining. Reset it in the Crash tab.")
+			M.Rejoin.inFlight = false
+			return
+		end
+
+		M.Rejoin.attempts = M.Rejoin.attempts + 1
+		UP.Stats.rejoins = (UP.Stats.rejoins or 0) + 1
+		M.Crash.RecordRejoin()
+
+		local base = tonumber(UP.Cfg.rejoinDelay) or 10
+		local backoff = M.Crash.BackoffSeconds(M.Rejoin.attempts)
+		local wait = math.max(base, backoff) + M.StaggerOffset()
+		UP.Log("rejoin", string.format("reason=%s attempt=%d backoff=%ds waiting %ds",
+			tostring(reason), M.Rejoin.attempts, backoff, wait))
+
 		task.wait(wait)
+
+		-- The connection can drop again during the backoff.
+		if UP.Cfg.checkInternet and not M.Net.Check() then
+			UP.Log("rejoin", "dropped again while waiting, going back to waiting for the connection")
+			M.Rejoin.inFlight = false
+			M.Rejoin.Go(reason)
+			return
+		end
+
 		M.Rejoin.QueueSelf()
 		-- Our own teleport is not a crash; say so before we go.
 		M.Crash.MarkCleanExit()
+
 		local placeId = game.PlaceId
 		local target = nil
 		if UP.Cfg.rejoinMode == "new" then
@@ -673,26 +731,26 @@ function M.Disconnect.Start()
 	end)
 end
 
---// ---- Atlas loader --------------------------------------------------
--- Atlas runs itself; this only re-runs it. The URL matters most after a
--- rejoin, where queue_on_teleport uses it to bring Atlas back with us.
+--// ---- companion script ----------------------------------------------
+-- Whatever script actually plays the game. This only re-runs it. The URL
+-- matters most after a rejoin, where queue_on_teleport brings it back.
 
-M.Atlas = {}
+M.Companion = {}
 
-function M.Atlas.Reload()
-	local loader = UP.Cfg.atlasLoader
+function M.Companion.Reload()
+	local loader = UP.Cfg.companionLoader
 	if type(loader) ~= "string" or loader == "" then
-		UP.Log("atlas", "no Atlas URL set - cannot reload")
+		UP.Log("companion", "no companion script URL set - nothing to start")
 		return false
 	end
 	local ok, err = pcall(function()
 		loadstring(game:HttpGet(loader))()
 	end)
 	if not ok then
-		UP.Log("atlas", "reload failed: " .. tostring(err))
+		UP.Log("companion", "reload failed: " .. tostring(err))
 		return false
 	end
-	UP.Log("atlas", "reload issued")
+	UP.Log("companion", "reload issued")
 	return true
 end
 
@@ -716,7 +774,10 @@ M.Autoexec.Candidates = {
 	"scripts/autoexec",
 }
 
-M.Autoexec.FileName = "bsw_uptime_autoexec.lua"
+M.Autoexec.FileName = "uptime_autoexec.lua"
+-- Anyone who flipped the switch before the rename has this sitting there.
+-- Left alone it keeps loading the script while the toggle reads OFF.
+M.Autoexec.LegacyFileNames = {"bsw_uptime_autoexec.lua"}
 
 function M.Autoexec.Folder()
 	if F.isfolder == nil then return nil end
@@ -735,7 +796,7 @@ function M.Autoexec.Path()
 end
 
 function M.Autoexec.SelfUrl()
-	local url = _G.BSW_UPTIME_SELF_URL
+	local url = _G.UPTIME_SELF_URL
 	if type(url) ~= "string" or url == "" then url = SELF_URL end
 	if type(url) ~= "string" then return "" end
 	return url
@@ -744,12 +805,38 @@ end
 -- Installed means the file is there AND still loads something. An
 -- executor with no delfile gets the file blanked instead of deleted, so
 -- checking existence alone would report ON after the user switched it off.
-function M.Autoexec.Installed()
-	local path = M.Autoexec.Path()
-	if path == nil then return false end
+function M.Autoexec.LegacyPaths()
+	local dir = M.Autoexec.Folder()
+	local out = {}
+	if dir == nil then return out end
+	for _, name in ipairs(M.Autoexec.LegacyFileNames) do
+		out[#out + 1] = dir .. "/" .. name
+	end
+	return out
+end
+
+local function loadsSomething(path)
 	local body = UP.ReadRaw(path)
 	if body == nil then return false end
 	return string.find(body, "loadstring", 1, true) ~= nil
+end
+
+function M.Autoexec.Installed()
+	local path = M.Autoexec.Path()
+	if path ~= nil and loadsSomething(path) then return true end
+	for _, old in ipairs(M.Autoexec.LegacyPaths()) do
+		if loadsSomething(old) then return true end
+	end
+	return false
+end
+
+local function removeOne(path)
+	if not loadsSomething(path) then return true end
+	if F.delfile ~= nil then
+		local ok = pcall(F.delfile, path)
+		if ok and not loadsSomething(path) then return true end
+	end
+	return UP.WriteRaw(path, "-- Uptime autoexec disabled\n")
 end
 
 -- Why it cannot be switched on, in words the user can act on.
@@ -774,13 +861,19 @@ function M.Autoexec.Install()
 	end
 	local path = M.Autoexec.Path()
 	local body = table.concat({
-		"-- BSW Uptime autoexec loader",
-		"-- Written by the BSW Uptime menu. Delete this file, or switch",
+		"-- Uptime autoexec loader",
+		"-- Written by the Uptime menu. Delete this file, or switch",
 		"-- 'Start automatically' off in the menu, to stop it running.",
 		string.format("loadstring(game:HttpGet(%q))()", M.Autoexec.SelfUrl()),
 	}, "\n")
 	local ok = UP.WriteRaw(path, body)
 	if ok then
+		for _, old in ipairs(M.Autoexec.LegacyPaths()) do
+			if loadsSomething(old) then
+				removeOne(old)
+				UP.Log("autoexec", "cleared the old " .. old)
+			end
+		end
 		UP.Log("autoexec", "installed at " .. path)
 		return true, nil
 	end
@@ -791,22 +884,17 @@ end
 function M.Autoexec.Remove()
 	local path = M.Autoexec.Path()
 	if path == nil then return true end
-	if not M.Autoexec.Installed() then return true end
-	if F.delfile ~= nil then
-		local ok = pcall(F.delfile, path)
-		if ok and not M.Autoexec.Installed() then
-			UP.Log("autoexec", "removed " .. path)
-			return true
-		end
+	local allOk = removeOne(path)
+	-- A leftover from the old name would keep loading us regardless.
+	for _, old in ipairs(M.Autoexec.LegacyPaths()) do
+		if not removeOne(old) then allOk = false end
 	end
-	-- No delfile: blank the file so it runs nothing, and say so plainly.
-	local ok = UP.WriteRaw(path, "-- BSW Uptime autoexec disabled\n")
-	if ok then
-		UP.Log("autoexec", "no delfile on this executor, blanked " .. path .. " instead")
-		return true
+	if allOk then
+		UP.Log("autoexec", "auto start removed")
+	else
+		UP.Log("autoexec", "could not remove the autoexec file - delete it by hand")
 	end
-	UP.Log("autoexec", "could not remove " .. path)
-	return false
+	return allOk
 end
 
 --// ---- performance --------------------------------------------------
@@ -1091,6 +1179,99 @@ function M.MemGuard.Stop()
 	M.MemGuard.running = false
 end
 
+--// ---- network -------------------------------------------------------
+-- An internet outage and a crash loop look identical to a retry counter:
+-- repeated failures, fast. They need opposite responses. A crash loop
+-- must stop; an outage must keep waiting, because the fix arrives on its
+-- own. So connectivity is checked before a rejoin, and time spent
+-- offline is not charged to the breaker.
+
+M.Net = {online = true, offlineSince = 0, lastCheck = 0, waiting = false}
+
+function M.Net.Probe()
+	local url = UP.Cfg.netProbeUrl
+	if type(url) ~= "string" or url == "" then return true end
+	-- The executor's request() reports status without throwing; HttpGet
+	-- throwing is itself the signal when request() is unavailable.
+	if F.request ~= nil then
+		local ok, res = pcall(F.request, {Url = url, Method = "GET"})
+		if ok and type(res) == "table" then
+			local code = tonumber(res.StatusCode) or 0
+			return code > 0
+		end
+		return false
+	end
+	local ok = pcall(function() game:HttpGet(url) end)
+	return ok == true
+end
+
+function M.Net.Check()
+	local up = M.Net.Probe()
+	M.Net.lastCheck = os.time()
+	if up ~= M.Net.online then
+		M.Net.online = up
+		if up then
+			local down = M.Net.offlineSince > 0 and (os.time() - M.Net.offlineSince) or 0
+			UP.Log("net", "internet is back after " .. UP.FormatSeconds(down))
+			M.Net.offlineSince = 0
+		else
+			M.Net.offlineSince = os.time()
+			UP.Log("net", "internet looks down")
+		end
+	end
+	return up
+end
+
+function M.Net.OfflineSeconds()
+	if M.Net.online or M.Net.offlineSince == 0 then return 0 end
+	return os.time() - M.Net.offlineSince
+end
+
+-- Blocks until the probe succeeds. Returns false only if a maximum wait
+-- was set and reached; 0 means wait forever, which is what an unattended
+-- window actually wants.
+function M.Net.WaitForInternet()
+	if not UP.Cfg.checkInternet then return true end
+	if M.Net.Check() then return true end
+	M.Net.waiting = true
+	local started = os.time()
+	local maxWait = (tonumber(UP.Cfg.netMaxWaitMin) or 0) * 60
+	local every = tonumber(UP.Cfg.netProbeSeconds) or 15
+	if every < 5 then every = 5 end
+	UP.Log("net", "waiting for the internet to come back before rejoining")
+	while true do
+		task.wait(every)
+		if M.Net.Check() then
+			M.Net.waiting = false
+			return true
+		end
+		if maxWait > 0 and (os.time() - started) >= maxWait then
+			M.Net.waiting = false
+			UP.Log("net", "gave up waiting after " .. UP.FormatSeconds(os.time() - started))
+			return false
+		end
+	end
+end
+
+-- Independent of the CoreGui error prompt, whose path moves between
+-- Roblox versions. If the probe fails for long enough, the connection is
+-- gone whether or not a prompt appeared.
+function M.Net.StartMonitor()
+	if M.Net.monitoring then return end
+	M.Net.monitoring = true
+	task.spawn(function()
+		while M.Net.monitoring do
+			local every = tonumber(UP.Cfg.netProbeSeconds) or 15
+			if every < 5 then every = 5 end
+			task.wait(every)
+			if UP.Cfg.checkInternet and not M.Net.waiting then
+				pcall(M.Net.Check)
+			end
+		end
+	end)
+	UP.Log("net", "watching the connection")
+end
+
 --// ---- anti crash ----------------------------------------------------
 -- Three different jobs under one heading: stop the client doing work it
 -- does not need, notice when it died, and refuse to loop forever if it
@@ -1356,9 +1537,9 @@ local function lbl(long, short)
 	return long
 end
 
-if _G.BSW_UPTIME_UI ~= nil then
-	pcall(function() _G.BSW_UPTIME_UI:Destroy() end)
-	_G.BSW_UPTIME_UI = nil
+if _G.UPTIME_UI ~= nil then
+	pcall(function() _G.UPTIME_UI:Destroy() end)
+	_G.UPTIME_UI = nil
 end
 
 local okLib, Rayfield = pcall(function()
@@ -1366,8 +1547,8 @@ local okLib, Rayfield = pcall(function()
 end)
 
 if not okLib or type(Rayfield) ~= "table" then
-	warn("[BSW Uptime] Rayfield failed to load: " .. tostring(Rayfield))
-	warn("[BSW Uptime] stability modules are running headless; no UI this session")
+	warn("[Uptime] Rayfield failed to load: " .. tostring(Rayfield))
+	warn("[Uptime] stability modules are running headless; no UI this session")
 	Rayfield = nil
 end
 
@@ -1448,10 +1629,11 @@ local function statusText()
 		"Crashes    : " .. tostring(UP.Stats.crashes or 0),
 		"Lua heap   : " .. string.format("%.0f Mb", UP.M.Crash.LuaHeapMb()),
 		"Breaker    : " .. (UP.Stats.breakerTripped == true and "TRIPPED - not rejoining" or "ok"),
+		"Internet   : " .. (UP.M.Net.online and "up" or ("DOWN for " .. UP.FormatSeconds(UP.M.Net.OfflineSeconds()))),
 		"Stagger    : " .. tostring(UP.M.StaggerOffset()) .. "s",
 		"Store      : " .. (UP.Ready and "ready" or "UNAVAILABLE - nothing will persist"),
 		"Queue hook : " .. (F.queueteleport ~= nil and "yes" or "NO - will not reload after rejoin"),
-		"Self URL   : " .. (((type(_G.BSW_UPTIME_SELF_URL) == "string" and _G.BSW_UPTIME_SELF_URL ~= "") or SELF_URL ~= "") and "set" or "NOT SET - no self reload"),
+		"Self URL   : " .. (((type(_G.UPTIME_SELF_URL) == "string" and _G.UPTIME_SELF_URL ~= "") or SELF_URL ~= "") and "set" or "NOT SET - no self reload"),
 		"Auto start : " .. (UP.M.Autoexec.Installed() and "on" or (UP.M.Autoexec.Blocker() or "off")),
 		"VirtualUser: " .. (VirtualUser ~= nil and "yes" or "NO - anti-AFK disabled"),
 	}, "\n")
@@ -1459,11 +1641,11 @@ end
 
 local function buildUI()
 	if Rayfield == nil then return end
-	_G.BSW_UPTIME_UI = Rayfield
+	_G.UPTIME_UI = Rayfield
 
 	local Window = Rayfield:CreateWindow({
-		Name = MOBILE and "BSW Uptime" or "BSW Uptime  |  24/7 AFK companion",
-		LoadingTitle = "BSW Uptime V" .. UP.Version,
+		Name = MOBILE and "Uptime" or "Uptime  |  24/7 AFK companion",
+		LoadingTitle = "Uptime V" .. UP.Version,
 		LoadingSubtitle = "instance " .. UP.InstanceId,
 		Theme = "Default",
 		DisableRayfieldPrompts = true,
@@ -1479,7 +1661,7 @@ local function buildUI()
 
 	StatusTab:CreateParagraph({
 		Title = "What is this?",
-		Content = "A tool that keeps Bee Swarm running while you are away. It does not play the game - Atlas does that. This just stops you getting kicked, puts you back in if you get disconnected, and keeps the game running smoothly overnight.\n\nThe numbers below reset each time you rejoin.",
+		Content = "Keeps any Roblox game running while you are away. It does not play the game - whatever script you use for that still does. This stops you getting kicked, puts you back in if you get disconnected or your internet drops, and keeps things running overnight.\n\nThe numbers below reset each time you rejoin.",
 	})
 
 	E.status = StatusTab:CreateParagraph({Title = "Session", Content = statusText()})
@@ -1544,6 +1726,42 @@ local function buildUI()
 		end,
 	})
 
+	UpTab:CreateParagraph({
+		Title = "If your internet drops",
+		Content = "An outage and a crash loop look the same to a retry counter, but they need opposite answers: a crash loop has to stop, an outage has to keep waiting.\n\nWith this on, the tool checks the connection before rejoining and simply waits while it is down. Waiting costs no retries and never trips the breaker, so it comes back whenever your internet does - minutes or hours later.",
+	})
+
+	E.checkInternet = UpTab:CreateToggle({
+		Name = lbl("Wait for the internet instead of giving up", "Wait out outages"),
+		CurrentValue = UP.Cfg.checkInternet,
+		Callback = function(v) UP.Cfg.checkInternet = v save() end,
+	})
+
+	E.netProbeSeconds = numField(UpTab, {
+		Name = "Check the connection every",
+		ShortName = "Check every",
+		Range = {5, 300}, Increment = 5, Suffix = "s",
+		Current = UP.Cfg.netProbeSeconds,
+		Callback = function(v) UP.Cfg.netProbeSeconds = v save() end,
+	})
+
+	E.netMaxWaitMin = numField(UpTab, {
+		Name = "Give up waiting after (0 = wait forever)",
+		ShortName = "Wait at most",
+		Range = {0, 1440}, Increment = 10, Suffix = "min",
+		Current = UP.Cfg.netMaxWaitMin,
+		Callback = function(v) UP.Cfg.netMaxWaitMin = v save() end,
+	})
+
+	UpTab:CreateButton({
+		Name = lbl("Test the connection now", "Test connection"),
+		Callback = function()
+			local up = UP.M.Net.Check()
+			note("Internet", up and "Connection is up" or "Cannot reach the internet", 4)
+			pcall(function() E.status:Set({Title = "Session", Content = statusText()}) end)
+		end,
+	})
+
 	E.rejoinMaxRetries = numField(UpTab, {
 		Name = lbl("Give up after this many failed rejoins (0 = never give up)", "Give up after"),
 		ShortName = "Give up after",
@@ -1554,7 +1772,7 @@ local function buildUI()
 
 	UpTab:CreateParagraph({
 		Title = "Coming back on its own",
-		Content = "After a rejoin or a server shutdown this tool restarts itself and Atlas automatically - nothing to set up.\n\nIt cannot do that if Roblox crashes or you close and reopen it, because nothing is running to notice. The switch below handles that by asking your executor to run this script every time you join.",
+		Content = "After a rejoin or a server shutdown this tool restarts itself and your other script automatically - nothing to set up.\n\nIt cannot do that if Roblox crashes or you close and reopen it, because nothing is running to notice. The switch below handles that by asking your executor to run this script every time you join.",
 	})
 
 	E.autoexec = UpTab:CreateToggle({
@@ -1579,25 +1797,25 @@ local function buildUI()
 	})
 
 	UpTab:CreateParagraph({
-		Title = "Atlas",
-		Content = "Paste your Atlas loadstring URL below. After a rejoin this tool uses it to start Atlas again - otherwise you come back to an empty game with nothing running.",
+		Title = "Your other script",
+		Content = "If you run another script that actually plays the game, paste its loadstring URL below. After a rejoin this tool starts it again - otherwise you come back to an empty game with nothing running.\n\nLeave it blank if you only want this tool.",
 	})
 
-	E.atlasLoader = UpTab:CreateInput({
-		Name = lbl("Atlas URL (used to restart Atlas after a rejoin)", "Atlas URL"),
-		CurrentValue = UP.Cfg.atlasLoader,
-		PlaceholderText = "your Atlas loadstring link",
+	E.companionLoader = UpTab:CreateInput({
+		Name = lbl("Script URL (restarted after a rejoin)", "Script URL"),
+		CurrentValue = UP.Cfg.companionLoader,
+		PlaceholderText = "loadstring link, or leave blank",
 		RemoveTextAfterFocusLost = false,
-		Callback = function(text) UP.Cfg.atlasLoader = tostring(text) save() end,
+		Callback = function(text) UP.Cfg.companionLoader = tostring(text) save() end,
 	})
 
 	UpTab:CreateButton({
-		Name = "Start Atlas now",
+		Name = lbl("Start that script now", "Start script now"),
 		Callback = function()
-			if UP.M.Atlas.Reload() then
-				note("Atlas", "Atlas started", 3)
+			if UP.M.Companion.Reload() then
+				note("Uptime", "Started", 3)
 			else
-				note("Atlas", "No Atlas URL set, or it errored", 5)
+				note("Uptime", "No URL set, or it errored", 5)
 			end
 		end,
 	})
@@ -1717,7 +1935,7 @@ local function buildUI()
 			UP.Cfg.hideOtherPlayers = v
 			save()
 			if v then
-				note("RAM", "Other players removed from your view only. Turn off if Atlas needs them.", 7)
+				note("RAM", "Other players removed from your view only. Turn off if your other script needs them.", 7)
 				UP.M.Ram.Sweep(true)
 			end
 		end,
@@ -1972,14 +2190,14 @@ local function buildUI()
 	})
 
 	InstTab:CreateParagraph({
-		Title = "BSW Uptime V" .. UP.Version,
-		Content = "Free to use and share. Menu by Rayfield (Sirius).\n\nYour settings are saved in the " .. UP.Root .. " folder next to your executor.",
+		Title = "Uptime V" .. UP.Version,
+		Content = "Works in any Roblox game. Free to use and share. Menu by Rayfield (Sirius).\n\nYour settings are saved in the " .. UP.Root .. " folder next to your executor.",
 	})
 
 	---- live refresh ------------------------------------------------
 
 	task.spawn(function()
-		while _G.BSW_UPTIME_UI ~= nil do
+		while _G.UPTIME_UI ~= nil do
 			task.wait(10)
 			pcall(function() E.status:Set({Title = "Session", Content = statusText()}) end)
 			pcall(function() E.log:Set({Title = "Recent events", Content = UP.RecentLog(MOBILE and 6 or 12)}) end)
@@ -2009,6 +2227,9 @@ local function buildUI()
 		pcall(function() E.breakerWindowMin:Set(UP.Cfg.breakerWindowMin) end)
 		pcall(function() E.backoffBase:Set(UP.Cfg.backoffBase) end)
 		pcall(function() E.backoffMax:Set(UP.Cfg.backoffMax) end)
+		pcall(function() E.checkInternet:Set(UP.Cfg.checkInternet) end)
+		pcall(function() E.netProbeSeconds:Set(UP.Cfg.netProbeSeconds) end)
+		pcall(function() E.netMaxWaitMin:Set(UP.Cfg.netMaxWaitMin) end)
 		pcall(function() E.perfMode:Set(UP.Cfg.perfMode) end)
 		pcall(function() E.memGuard:Set(UP.Cfg.memGuard) end)
 		pcall(function() E.memLimitMb:Set(UP.Cfg.memLimitMb) end)
@@ -2028,6 +2249,9 @@ end
 local function boot()
 	if canFile() then
 		UP.EnsureFolders()
+		if UP.MigrateLegacy() then
+			UP.Log("boot", "carried settings over from the old bsw_uptime folder")
+		end
 		UP.LoadProfile()
 		UP.PullShared()
 		UP.Ready = true
@@ -2036,10 +2260,10 @@ local function boot()
 		UP.Stats = {rejoins = 0, afkPokes = 0, lastBoot = 0, totalUptimeSeconds = 0}
 		UP.Baseline = {}
 		UP.Ready = false
-		warn("[BSW Uptime] executor filesystem unavailable: settings will not persist this session")
+		warn("[Uptime] executor filesystem unavailable: settings will not persist this session")
 	end
 
-	UP.Log("boot", "BSW Uptime V" .. UP.Version .. " on instance " .. UP.InstanceId)
+	UP.Log("boot", "Uptime V" .. UP.Version .. " on instance " .. UP.InstanceId)
 
 	if not UP.Ready then
 		UP.Log("boot", "NO FILESYSTEM - nothing will survive a rejoin")
@@ -2050,7 +2274,7 @@ local function boot()
 
 	-- A rejoin that does not bring the scripts back is a window that dies
 	-- silently, so say so at boot rather than at 4am.
-	local selfUrl = _G.BSW_UPTIME_SELF_URL
+	local selfUrl = _G.UPTIME_SELF_URL
 	if type(selfUrl) ~= "string" or selfUrl == "" then selfUrl = SELF_URL end
 	if selfUrl == "" then
 		UP.Log("boot", "SELF_URL is empty: this script will NOT reload itself after a rejoin")
@@ -2080,6 +2304,7 @@ local function boot()
 	UP.M.Crash.StartBreadcrumb()
 	UP.M.Crash.StartErrorLog()
 	UP.M.Crash.StartEmergencyGuard()
+	UP.M.Net.StartMonitor()
 	if UP.Cfg.hideRobloxUi then UP.M.Crash.HideRobloxUi(true) end
 	if UP.Cfg.killNewEffects then UP.M.Crash.KillNewEffects(true) end
 	if UP.Stats.breakerTripped == true then
@@ -2090,15 +2315,16 @@ local function boot()
 
 	buildUI()
 
-	-- Namespaced handle so Atlas, a console, or your own code can read
+	-- Namespaced handle so another script, a console, or your own code can read
 	-- status without reaching into locals. Deliberately not a bare name.
-	_G.BSW_UPTIME = UP
+	_G.UPTIME = UP
+	_G.BSW_UPTIME = UP -- old name, kept so anything referencing it still works
 
 	UP.Log("boot", "all modules started")
 end
 
 local ok, err = pcall(boot)
 if not ok then
-	warn("[BSW Uptime] boot failed: " .. tostring(err))
-	_G.BSW_UPTIME_RUNNING = nil
+	warn("[Uptime] boot failed: " .. tostring(err))
+	_G.UPTIME_RUNNING = nil
 end
