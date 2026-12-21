@@ -1,5 +1,5 @@
 --[[
-	Uptime V1.10
+	Uptime V1.11
 	24/7 AFK stability companion. Works in any Roblox game.
 
 	Runs ALONGSIDE whatever script actually plays the game. This one does
@@ -20,7 +20,7 @@ if _G.UPTIME_RUNNING and not _G.UPTIME_DEBUG then
 end
 _G.UPTIME_RUNNING = true
 
-local VERSION = "1.10"
+local VERSION = "1.11"
 
 --// ---- EDIT THIS ONE LINE IN YOUR HOSTED COPY -----------------------
 -- The raw URL this file is served from. It is queued through
@@ -139,6 +139,9 @@ UP.Defaults = {
 	netMaxWaitMin = 0,
 	logErrors = true,
 	crashBreaker = true,
+	minHealthySeconds = 90,
+	pingStallDetect = true,
+	pingStallSeconds = 45,
 	breakerMax = 5,
 	breakerWindowMin = 10,
 	backoffBase = 10,
@@ -182,6 +185,9 @@ UP.SharedKeys = {
 	netMaxWaitMin = true,
 	logErrors = true,
 	crashBreaker = true,
+	minHealthySeconds = 90,
+	pingStallDetect = true,
+	pingStallSeconds = 45,
 	breakerMax = true,
 	breakerWindowMin = true,
 	backoffBase = true,
@@ -352,6 +358,8 @@ function UP.LoadProfile()
 		lastBoot = 0,
 		totalUptimeSeconds = 0,
 		crashes = 0,
+		shortSessions = 0,
+		dropouts = 0,
 		lastAlive = 0,
 		cleanExit = true,
 		recentRejoins = {},
@@ -1272,6 +1280,76 @@ function M.Net.StartMonitor()
 	UP.Log("net", "watching the connection")
 end
 
+--// ---- server connection ---------------------------------------------
+-- The error prompt lives in CoreGui and its path moves between Roblox
+-- versions, so it cannot be the only way we notice a drop. Ping to the
+-- server is a second, independent signal: if the number stops changing
+-- while the internet is still up, the connection to the server is gone
+-- even though nothing visible has happened yet.
+
+M.Link = {lastPing = nil, lastChange = 0, available = nil, watching = false}
+
+function M.Link.Ping()
+	local v = nil
+	pcall(function()
+		local Stats = game:GetService("Stats")
+		v = Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+	end)
+	return v
+end
+
+function M.Link.StartWatch()
+	if M.Link.watching then return end
+	M.Link.watching = true
+	M.Link.lastChange = os.time()
+
+	local probe = M.Link.Ping()
+	M.Link.available = (probe ~= nil)
+	if not M.Link.available then
+		UP.Log("link", "ping is not readable on this client, using the error prompt alone")
+		return
+	end
+	M.Link.lastPing = probe
+
+	task.spawn(function()
+		while M.Link.watching do
+			task.wait(5)
+			if UP.Cfg.pingStallDetect and not M.Rejoin.inFlight then
+				local v = M.Link.Ping()
+				if v ~= nil then
+					if v ~= M.Link.lastPing then
+						M.Link.lastPing = v
+						M.Link.lastChange = os.time()
+					else
+						local stalled = os.time() - M.Link.lastChange
+						local limit = tonumber(UP.Cfg.pingStallSeconds) or 45
+						if limit > 0 and stalled >= limit then
+							-- Only meaningful while the internet itself is up;
+							-- if it is down, the outage path owns this.
+							local netUp = true
+							if UP.Cfg.checkInternet then netUp = M.Net.Check() end
+							if netUp then
+								UP.Log("link", string.format(
+									"ping has not moved for %ds but the internet is fine - the server connection is gone", stalled))
+								M.Link.lastChange = os.time()
+								M.Rejoin.Go("server connection stalled")
+							else
+								M.Link.lastChange = os.time()
+							end
+						end
+					end
+				end
+			end
+		end
+	end)
+	UP.Log("link", "watching the server connection")
+end
+
+function M.Link.StallSeconds()
+	if M.Link.available ~= true then return -1 end
+	return os.time() - M.Link.lastChange
+end
+
 --// ---- anti crash ----------------------------------------------------
 -- Three different jobs under one heading: stop the client doing work it
 -- does not need, notice when it died, and refuse to loop forever if it
@@ -1408,27 +1486,59 @@ end
 -- A rejoin loop was survivable when it died with the process. With the
 -- autoexec switch on it re-arms every launch, so it needs a hard stop.
 
+-- Entries are {t = when, short = was the session before it brief}.
+-- Older builds stored a bare number; those are read as short so an
+-- upgrade does not silently forget a loop in progress.
+local function entryTime(e)
+	if type(e) == "number" then return e end
+	if type(e) == "table" then return tonumber(e.t) or 0 end
+	return 0
+end
+
+local function entryShort(e)
+	if type(e) == "number" then return true end
+	if type(e) == "table" then return e.short == true end
+	return false
+end
+
 function M.Crash.PruneRejoins()
 	local window = (tonumber(UP.Cfg.breakerWindowMin) or 10) * 60
 	local now = os.time()
 	local kept = {}
+	local shortCount = 0
 	if type(UP.Stats.recentRejoins) == "table" then
-		for _, t in ipairs(UP.Stats.recentRejoins) do
-			if type(t) == "number" and (now - t) < window then
-				kept[#kept + 1] = t
+		for _, e in ipairs(UP.Stats.recentRejoins) do
+			local t = entryTime(e)
+			if t > 0 and (now - t) < window then
+				kept[#kept + 1] = e
+				if entryShort(e) then shortCount = shortCount + 1 end
 			end
 		end
 	end
 	UP.Stats.recentRejoins = kept
-	return #kept
+	return shortCount, #kept
 end
 
+-- A crash loop dies within seconds of coming back. Flaky wifi gives you
+-- a healthy session and then drops it. Both produce frequent rejoins, so
+-- frequency alone cannot tell them apart - session length can, and only
+-- the short ones are evidence of a loop.
 function M.Crash.RecordRejoin()
 	M.Crash.PruneRejoins()
-	UP.Stats.recentRejoins[#UP.Stats.recentRejoins + 1] = os.time()
+	local lived = UP.Uptime()
+	local healthy = tonumber(UP.Cfg.minHealthySeconds) or 90
+	local wasShort = lived < healthy
+	if wasShort then
+		UP.Stats.shortSessions = (UP.Stats.shortSessions or 0) + 1
+	else
+		UP.Stats.dropouts = (UP.Stats.dropouts or 0) + 1
+	end
+	UP.Stats.recentRejoins[#UP.Stats.recentRejoins + 1] = {t = os.time(), short = wasShort}
 	while #UP.Stats.recentRejoins > 30 do
 		table.remove(UP.Stats.recentRejoins, 1)
 	end
+	UP.Log("rejoin", string.format("session lasted %s - counted as %s",
+		UP.FormatSeconds(lived), wasShort and "a short session" or "a dropout, not a loop"))
 	pcall(UP.SaveProfile)
 end
 
@@ -1437,15 +1547,20 @@ end
 function M.Crash.BreakerTripped()
 	if not UP.Cfg.crashBreaker then return false end
 	if UP.Stats.breakerTripped == true then return true end
-	local recent = M.Crash.PruneRejoins()
+	local shortCount, total = M.Crash.PruneRejoins()
 	local maxN = tonumber(UP.Cfg.breakerMax) or 5
-	if maxN > 0 and recent >= maxN then
+	if maxN > 0 and shortCount >= maxN then
 		UP.Stats.breakerTripped = true
 		pcall(UP.SaveProfile)
 		UP.Log("crash", string.format(
-			"BREAKER TRIPPED: %d rejoins in %s minutes. Stopping so this does not loop all night. Reset it in the Crash tab.",
-			recent, tostring(UP.Cfg.breakerWindowMin)))
+			"BREAKER TRIPPED: %d sessions died within %ss, inside %s minutes. That is a loop, not a bad connection. Reset it in the Crash tab.",
+			shortCount, tostring(UP.Cfg.minHealthySeconds), tostring(UP.Cfg.breakerWindowMin)))
 		return true
+	end
+	if total > shortCount and total >= maxN then
+		UP.Log("crash", string.format(
+			"%d rejoins recently but only %d were short - treating this as a flaky connection, not a loop",
+			total, shortCount))
 	end
 	return false
 end
@@ -1627,9 +1742,13 @@ local function statusText()
 		"Perf mode  : " .. tostring(UP.M.Perf.applied),
 		"Platform   : " .. UP.M.Ram.Platform(),
 		"Crashes    : " .. tostring(UP.Stats.crashes or 0),
+		"Dropouts   : " .. tostring(UP.Stats.dropouts or 0) .. " (connection)  " ..
+			tostring(UP.Stats.shortSessions or 0) .. " (died fast)",
 		"Lua heap   : " .. string.format("%.0f Mb", UP.M.Crash.LuaHeapMb()),
 		"Breaker    : " .. (UP.Stats.breakerTripped == true and "TRIPPED - not rejoining" or "ok"),
 		"Internet   : " .. (UP.M.Net.online and "up" or ("DOWN for " .. UP.FormatSeconds(UP.M.Net.OfflineSeconds()))),
+		"Server link: " .. (UP.M.Link.available ~= true and "ping unreadable"
+			or ("ping moved " .. tostring(UP.M.Link.StallSeconds()) .. "s ago")),
 		"Stagger    : " .. tostring(UP.M.StaggerOffset()) .. "s",
 		"Store      : " .. (UP.Ready and "ready" or "UNAVAILABLE - nothing will persist"),
 		"Queue hook : " .. (F.queueteleport ~= nil and "yes" or "NO - will not reload after rejoin"),
@@ -1751,6 +1870,33 @@ local function buildUI()
 		Range = {0, 1440}, Increment = 10, Suffix = "min",
 		Current = UP.Cfg.netMaxWaitMin,
 		Callback = function(v) UP.Cfg.netMaxWaitMin = v save() end,
+	})
+
+	UpTab:CreateParagraph({
+		Title = "If your wifi is unreliable",
+		Content = "Some connections blip just long enough that Roblox gives up while the internet itself is fine. That means frequent but perfectly normal rejoins.\n\nThe tool tells that apart from a real crash loop by how long the session lasted. Dying within a minute and a half looks like a loop; dropping after a good run looks like wifi. Only the first kind counts toward stopping.",
+	})
+
+	E.minHealthySeconds = numField(UpTab, {
+		Name = "A session shorter than this looks like a crash",
+		ShortName = "Healthy after",
+		Range = {10, 900}, Increment = 10, Suffix = "s",
+		Current = UP.Cfg.minHealthySeconds,
+		Callback = function(v) UP.Cfg.minHealthySeconds = v save() end,
+	})
+
+	E.pingStallDetect = UpTab:CreateToggle({
+		Name = lbl("Notice a dead server connection by watching ping", "Watch ping"),
+		CurrentValue = UP.Cfg.pingStallDetect,
+		Callback = function(v) UP.Cfg.pingStallDetect = v save() end,
+	})
+
+	E.pingStallSeconds = numField(UpTab, {
+		Name = "Rejoin if ping stops moving for",
+		ShortName = "Ping frozen for",
+		Range = {15, 600}, Increment = 5, Suffix = "s",
+		Current = UP.Cfg.pingStallSeconds,
+		Callback = function(v) UP.Cfg.pingStallSeconds = v save() end,
 	})
 
 	UpTab:CreateButton({
@@ -2022,7 +2168,7 @@ local function buildUI()
 
 	CrashTab:CreateParagraph({
 		Title = "If it keeps crashing",
-		Content = "With 'Start automatically' on, a crash loop restarts itself every launch. Nothing else here would stop that.\n\nThe breaker counts rejoins across sessions. Too many too fast and it stops and says so, instead of hammering the server all night.",
+		Content = "With 'Start automatically' on, a crash loop restarts itself every launch. Nothing else here would stop that.\n\nOnly sessions that died fast count toward it. Rejoins after a healthy run are treated as a bad connection and are not held against you, so unreliable wifi will not stop the tool.",
 	})
 
 	E.crashBreaker = CrashTab:CreateToggle({
@@ -2032,7 +2178,7 @@ local function buildUI()
 	})
 
 	E.breakerMax = numField(CrashTab, {
-		Name = "Stop after this many rejoins",
+		Name = "Stop after this many short sessions",
 		ShortName = "Stop after",
 		Range = {2, 50}, Increment = 1, Suffix = "rejoins",
 		Current = UP.Cfg.breakerMax,
@@ -2230,6 +2376,9 @@ local function buildUI()
 		pcall(function() E.checkInternet:Set(UP.Cfg.checkInternet) end)
 		pcall(function() E.netProbeSeconds:Set(UP.Cfg.netProbeSeconds) end)
 		pcall(function() E.netMaxWaitMin:Set(UP.Cfg.netMaxWaitMin) end)
+		pcall(function() E.minHealthySeconds:Set(UP.Cfg.minHealthySeconds) end)
+		pcall(function() E.pingStallDetect:Set(UP.Cfg.pingStallDetect) end)
+		pcall(function() E.pingStallSeconds:Set(UP.Cfg.pingStallSeconds) end)
 		pcall(function() E.perfMode:Set(UP.Cfg.perfMode) end)
 		pcall(function() E.memGuard:Set(UP.Cfg.memGuard) end)
 		pcall(function() E.memLimitMb:Set(UP.Cfg.memLimitMb) end)
@@ -2305,6 +2454,7 @@ local function boot()
 	UP.M.Crash.StartErrorLog()
 	UP.M.Crash.StartEmergencyGuard()
 	UP.M.Net.StartMonitor()
+	UP.M.Link.StartWatch()
 	if UP.Cfg.hideRobloxUi then UP.M.Crash.HideRobloxUi(true) end
 	if UP.Cfg.killNewEffects then UP.M.Crash.KillNewEffects(true) end
 	if UP.Stats.breakerTripped == true then

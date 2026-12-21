@@ -65,6 +65,11 @@ Keeps you in the game.
 - **Check every / Wait at most** — how often it tests the connection, and
   whether to ever give up. `0` means wait forever, which is usually right.
 - **Test connection** — checks right now and tells you.
+- **Healthy after** — a session shorter than this looks like a crash.
+  Longer, and a disconnect is treated as a bad connection instead.
+- **Watch ping** — notices the server connection dying even when no error
+  box appears, by watching whether ping is still moving.
+- **Ping frozen for** — how long a frozen ping means the link is gone.
 - **Script URL** — your other script's loadstring link. Restarted after a
   rejoin.
 - **Start script now** / **Rejoin now** — buttons to test both.
@@ -127,8 +132,12 @@ restarts itself every launch and nothing else here would stop it. The
 breaker counts rejoins across sessions — too many too fast and it stops
 and says so, rather than hammering the server all night.
 
-- **Stop after / within** — how many rejoins in how many minutes trips it.
-  Five in ten minutes by default.
+- **Stop after / within** — how many *short* sessions in how many minutes
+  trips it. Five in ten minutes by default.
+
+Only sessions that died fast count. If your wifi drops you after a good
+run, that is a bad connection rather than a loop, and it is not held
+against you — so unreliable internet will not stop the tool.
 - **Backoff** — each retry waits longer than the last, 10 seconds
   doubling up to five minutes, so a bad server is not hit on a loop.
 - **Reset breaker** — clears it and starts trying again.
