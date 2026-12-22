@@ -1,4 +1,4 @@
-# Uptime V2.00 — one loader
+# Uptime V2.01 — one loader
 
 Keeps a Roblox session alive while you are away, in any game, and adds
 extra tabs when it recognises the game you are in.

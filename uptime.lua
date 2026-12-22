@@ -1,5 +1,5 @@
 --[[
-	Uptime V2.00
+	Uptime V2.01
 	One loader. A universal AFK core, plus game modules that appear only
 	in the games they belong to.
 
@@ -33,7 +33,7 @@ _G.UPTIME_SUITE_RUNNING = true
 _G.UPTIME_RUNNING = true
 _G.BSX_CASES_RUNNING = true
 
-local SUITE_VERSION = "2.00"
+local SUITE_VERSION = "2.01"
 
 --// ---- EDIT THIS ONE LINE IN YOUR HOSTED COPY -----------------------
 -- The raw URL this file is served from. It is queued through
@@ -1900,9 +1900,11 @@ BSX.Defaults = {
 	reportSeconds = 60,
 	botEnabled = false,
 
-	-- learned remote signatures, filled by the Learn tab
-	learnedPurchase = "",
-	learnedOpen = "",
+	-- Learned call captures, keyed by case id:
+	--   learned[caseId] = {purchase = "<json>", open = "<json>"}
+	-- Per case because the id is sealed inside a buffer and cannot be
+	-- swapped out of a capture.
+	learned = {},
 }
 
 --// ---- mailbox ------------------------------------------------------
@@ -2177,10 +2179,80 @@ end
 
 G.Learn = {hooked = false, watching = false}
 
+-- BloxStrike serialises the case id into a buffer before sending, so a
+-- captured call cannot be stored as JSON and the id cannot be swapped
+-- out of it. Buffers are kept as their raw bytes instead and rebuilt on
+-- replay, which means a capture only ever replays the case it was
+-- learned from - hence learning per case.
+local function packValue(v, depth)
+	depth = (depth or 0) + 1
+	if depth > 6 then return nil end
+	local t = typeof ~= nil and typeof(v) or type(v)
+	if t == "buffer" then
+		local ok, bytes = pcall(function() return buffer.tostring(v) end)
+		if ok then return {__buf = bytes} end
+		return nil
+	end
+	if t == "table" then
+		local out = {__tbl = {}}
+		for k, val in pairs(v) do
+			if type(k) == "string" or type(k) == "number" then
+				local packed = packValue(val, depth)
+				if packed ~= nil then out.__tbl[tostring(k)] = packed end
+			end
+		end
+		return out
+	end
+	if t == "string" or t == "number" or t == "boolean" then
+		return {__raw = v}
+	end
+	-- Instances, userdata and functions are not storable. Replay of a
+	-- call containing one is refused rather than silently sending nil.
+	return {__unsupported = t}
+end
+
+local function unpackValue(v)
+	if type(v) ~= "table" then return nil, "bad record" end
+	if v.__buf ~= nil then
+		local ok, buf = pcall(function() return buffer.fromstring(v.__buf) end)
+		if ok then return buf end
+		return nil, "could not rebuild the buffer"
+	end
+	if v.__raw ~= nil then return v.__raw end
+	if v.__unsupported ~= nil then return nil, "the call carries a " .. tostring(v.__unsupported) .. ", which cannot be replayed" end
+	if v.__tbl ~= nil then
+		local out = {}
+		for k, inner in pairs(v.__tbl) do
+			local val, err = unpackValue(inner)
+			if err ~= nil then return nil, err end
+			local nk = tonumber(k)
+			out[nk ~= nil and nk or k] = val
+		end
+		return out
+	end
+	return nil, "unknown record"
+end
+
+function G.PackArgs(args)
+	local out = {}
+	for i, v in ipairs(args) do out[i] = packValue(v) end
+	return out
+end
+
+function G.UnpackArgs(packed)
+	local out = {}
+	for i, v in ipairs(packed) do
+		local val, err = unpackValue(v)
+		if err ~= nil then return nil, err end
+		out[i] = val
+	end
+	return out
+end
+
 function G.DescribeArgs(args)
 	local bits = {}
 	for i, v in ipairs(args) do
-		local t = type(v)
+		local t = typeof ~= nil and typeof(v) or type(v)
 		if t == "table" then
 			bits[#bits + 1] = i .. ":table"
 		else
@@ -2217,13 +2289,24 @@ function G.StartLearn()
 				local args = {...}
 				local which = (self == purchase) and "purchase" or "open"
 				local desc = G.DescribeArgs(args)
-				local encoded = BSX.Encode(args)
-				if encoded ~= nil then
-					BSX.Cfg["learned" .. (which == "purchase" and "Purchase" or "Open")] = encoded
-					pcall(BSX.Save)
+				local caseId = BSX.Cfg.caseId
+				if caseId == nil or caseId == "" then
+					BSX.Log("learn", "captured a " .. which ..
+						" but no case is selected - pick one on the Buy tab first, then learn again")
+					if G.OnLearned ~= nil then pcall(G.OnLearned, which, "no case selected") end
+				else
+					local encoded = BSX.Encode(G.PackArgs(args))
+					if encoded ~= nil then
+						BSX.Cfg.learned = BSX.Cfg.learned or {}
+						BSX.Cfg.learned[caseId] = BSX.Cfg.learned[caseId] or {}
+						BSX.Cfg.learned[caseId][which] = encoded
+						pcall(BSX.Save)
+						BSX.Log("learn", caseId .. " " .. which .. " -> " .. desc)
+					else
+						BSX.Log("learn", "could not store the " .. which .. " call")
+					end
+					if G.OnLearned ~= nil then pcall(G.OnLearned, which, caseId .. ": " .. desc) end
 				end
-				BSX.Log("learn", which .. " -> " .. desc)
-				if G.OnLearned ~= nil then pcall(G.OnLearned, which, desc) end
 			end
 		end
 		return old(self, ...)
@@ -2240,38 +2323,42 @@ function G.StopLearn()
 	BSX.Log("learn", "stopped watching")
 end
 
-function G.LearnedArgs(which)
-	local raw = BSX.Cfg["learned" .. (which == "purchase" and "Purchase" or "Open")]
+function G.LearnedArgs(which, caseId)
+	local all = BSX.Cfg.learned
+	if type(all) ~= "table" then return nil end
+	local forCase = all[caseId]
+	if type(forCase) ~= "table" then return nil end
+	local raw = forCase[which]
 	if type(raw) ~= "string" or raw == "" then return nil end
-	local t = BSX.Decode(raw)
-	if type(t) ~= "table" then return nil end
-	return t
+	local packed = BSX.Decode(raw)
+	if type(packed) ~= "table" then return nil end
+	return packed
 end
 
--- Replays the learned call with the case id substituted wherever the
--- recorded arguments carried the id that was learned.
-function G.BuildArgs(which, caseId)
-	local learned = G.LearnedArgs(which)
-	if learned == nil then return nil end
+function G.HasLearned(which, caseId)
+	return G.LearnedArgs(which, caseId) ~= nil
+end
+
+function G.LearnedCases()
 	local out = {}
-	for i, v in ipairs(learned) do
-		if type(v) == "string" and G.CaseById(v) ~= nil then
-			out[i] = caseId
-		elseif type(v) == "table" then
-			local copy = {}
-			for k2, v2 in pairs(v) do
-				if type(v2) == "string" and G.CaseById(v2) ~= nil then
-					copy[k2] = caseId
-				else
-					copy[k2] = v2
-				end
-			end
-			out[i] = copy
-		else
-			out[i] = v
-		end
+	local all = BSX.Cfg.learned
+	if type(all) ~= "table" then return out end
+	for id, rec in pairs(all) do
+		if type(rec) == "table" and rec.purchase ~= nil then out[#out + 1] = id end
 	end
+	table.sort(out)
 	return out
+end
+
+-- The case id lives inside the buffer, so there is nothing to swap: a
+-- capture replays exactly the case it was learned from.
+function G.BuildArgs(which, caseId)
+	local packed = G.LearnedArgs(which, caseId)
+	if packed == nil then
+		return nil, "nothing learned for " .. tostring(caseId) ..
+			" - pick that case, press Start watching, and buy one by hand"
+	end
+	return G.UnpackArgs(packed)
 end
 
 
@@ -2417,7 +2504,8 @@ function A.BuyOne(caseId)
 	local allowed, why = A.CheckLimits(case.price)
 	if not allowed then return false, why end
 
-	local args = BSX.G.BuildArgs("purchase", caseId)
+	local args, why2 = BSX.G.BuildArgs("purchase", caseId)
+	if args == nil then return false, why2 end
 	local ok, err = A.FireStore("PurchaseCase", args)
 	if not ok then
 		BSX.Session.errors = BSX.Session.errors + 1
@@ -2434,7 +2522,8 @@ function A.BuyOne(caseId)
 end
 
 function A.OpenOne(caseId)
-	local args = BSX.G.BuildArgs("open", caseId)
+	local args, why2 = BSX.G.BuildArgs("open", caseId)
+	if args == nil then return false, why2 end
 	local ok, err = A.FireStore("OpenCase", args)
 	if not ok then
 		BSX.Session.errors = BSX.Session.errors + 1
@@ -2559,8 +2648,9 @@ function A.StatusTable()
 		casePrice = case and case.price or 0,
 		looping = A.looping,
 		busy = A.busy,
-		learnedPurchase = BSX.Cfg.learnedPurchase ~= "",
-		learnedOpen = BSX.Cfg.learnedOpen ~= "",
+		learnedPurchase = BSX.G.HasLearned("purchase", BSX.Cfg.caseId),
+		learnedOpen = BSX.G.HasLearned("open", BSX.Cfg.caseId),
+		learnedCases = BSX.G.LearnedCases(),
 		session = {
 			bought = BSX.Session.bought,
 			opened = BSX.Session.opened,
@@ -3634,8 +3724,10 @@ local function bbstatusText()
 		"Credits  : " .. (s.creditsKnown and tostring(s.credits) or "unknown on this build"),
 		"Case     : " .. s.case .. (s.casePrice > 0 and ("  (" .. tostring(s.casePrice) .. ")") or ""),
 		"Loop     : " .. (s.looping and "running" or "stopped"),
-		"Learned  : buy=" .. (s.learnedPurchase and "yes" or "NO") ..
+		"Learned  : this case buy=" .. (s.learnedPurchase and "yes" or "NO") ..
 			"  open=" .. (s.learnedOpen and "yes" or "NO"),
+		"Learned  : " .. tostring(#(s.learnedCases or {})) .. " case(s) total" ..
+			(#(s.learnedCases or {}) > 0 and ("  [" .. table.concat(s.learnedCases, ", ") .. "]") or ""),
 		"Session  : " .. tostring(s.session.bought) .. " bought, " ..
 			tostring(s.session.opened) .. " opened, " .. tostring(s.session.spent) .. " spent",
 		"Denied   : " .. tostring(s.session.denied) .. "   errors: " .. tostring(s.session.errors),
@@ -3668,13 +3760,13 @@ function BSX.BuildTabs(Window)
 
 	LearnTab:CreateParagraph({
 		Title = "Do this once, first",
-		Content = "The game's own code is not readable from here, so this script does not know what a purchase looks like until it sees one.\n\nPress Start watching, then buy and open ONE case by hand in the game's store. It records exactly what the game sent and reuses it. You only ever do this once per account.",
+		Content = "BloxStrike packs the case id into a buffer before sending it, so the script cannot build a purchase itself - and it cannot swap the id out of one it recorded either.\n\nSo it learns per case:\n\n1. Buy tab - pick the case you want\n2. Here - press Start watching\n3. In the game's store, buy and open ONE of that case by hand\n\nIt keeps those exact bytes and replays them. Repeat for each case you want to farm.",
 	})
 
 	BE.learned = LearnTab:CreateParagraph({
 		Title = "Learned so far",
-		Content = "buy: " .. (BSX.Cfg.learnedPurchase ~= "" and "yes" or "not yet") ..
-			"\nopen: " .. (BSX.Cfg.learnedOpen ~= "" and "yes" or "not yet"),
+		Content = "selected case buy: " .. (BSX.G.HasLearned("purchase", BSX.Cfg.caseId) and "yes" or "not yet") ..
+			"\nselected case open: " .. (BSX.G.HasLearned("open", BSX.Cfg.caseId) and "yes" or "not yet"),
 	})
 
 	-- Fires from the metamethod hook, i.e. on a game thread. It may only
@@ -3706,10 +3798,9 @@ function BSX.BuildTabs(Window)
 	LearnTab:CreateButton({
 		Name = lbl("Forget what was learned", "Forget"),
 		Callback = function()
-			BSX.Cfg.learnedPurchase = ""
-			BSX.Cfg.learnedOpen = ""
+			BSX.Cfg.learned = {}
 			bsave()
-			pcall(function() BE.learned:Set({Title = "Learned so far", Content = "buy: not yet\nopen: not yet"}) end)
+			pcall(function() BE.learned:Set({Title = "Learned so far", Content = "nothing learned for any case"}) end)
 			bnote("Learn", "Cleared", 3)
 		end,
 	})
@@ -3929,8 +4020,8 @@ function BSX.BuildTabs(Window)
 				pcall(function()
 					BE.learned:Set({
 						Title = "Learned so far",
-						Content = "buy: " .. (BSX.Cfg.learnedPurchase ~= "" and "yes" or "not yet") ..
-							"\nopen: " .. (BSX.Cfg.learnedOpen ~= "" and "yes" or "not yet") ..
+						Content = "buy: " .. (BSX.G.HasLearned("purchase", BSX.Cfg.caseId) and "yes" or "not yet") ..
+							"\nopen: " .. (BSX.G.HasLearned("open", BSX.Cfg.caseId) and "yes" or "not yet") ..
 							"\n\nlast seen " .. tostring(shownLearn),
 					})
 				end)
