@@ -107,6 +107,9 @@ window you are not watching.
 - **Sweep every** — new scenery loads as you move, so it sweeps again on
   a timer.
 - **Sweep now** — shows memory before and after.
+- **Resume sweeps** — if five sweeps in a row free under 20 Mb, the
+  timer stops by itself: that game is not giving the memory back and
+  sweeping it is wasted CPU. This starts it again.
 
 Nothing here can force Roblox to release memory. It can only stop it
 holding things it does not need.
@@ -122,8 +125,10 @@ is not.
   they appear.
 - **Panic at** — rejoin *before* the client dies. It sweeps first and
   only rejoins if that was not enough. `0` turns it off.
-- **Log errors** — script errors go to the log file, so a crash leaves a
-  trail.
+- **Log errors** — off by default. It catches *every* error the client
+  throws, including the game's own, so the log fills with problems that
+  are not yours. Rate limited to 10 a minute and each line is marked
+  `[ours]` or `[game]`.
 
 Turning the graphics off entirely is on the RAM tab as **Stop drawing**.
 

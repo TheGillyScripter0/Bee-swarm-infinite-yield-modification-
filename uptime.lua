@@ -1,5 +1,5 @@
 --[[
-	Uptime V1.12
+	Uptime V1.13
 	24/7 AFK stability companion. Works in any Roblox game.
 
 	Runs ALONGSIDE whatever script actually plays the game. This one does
@@ -20,7 +20,7 @@ if _G.UPTIME_RUNNING and not _G.UPTIME_DEBUG then
 end
 _G.UPTIME_RUNNING = true
 
-local VERSION = "1.12"
+local VERSION = "1.13"
 
 --// ---- EDIT THIS ONE LINE IN YOUR HOSTED COPY -----------------------
 -- The raw URL this file is served from. It is queued through
@@ -137,7 +137,7 @@ UP.Defaults = {
 	netProbeUrl = "https://www.gstatic.com/generate_204",
 	netProbeSeconds = 15,
 	netMaxWaitMin = 0,
-	logErrors = true,
+	logErrors = false,
 	crashBreaker = true,
 	minHealthySeconds = 90,
 	pingStallDetect = true,
@@ -183,7 +183,7 @@ UP.SharedKeys = {
 	netProbeUrl = true,
 	netProbeSeconds = true,
 	netMaxWaitMin = true,
-	logErrors = true,
+	logErrors = false,
 	crashBreaker = true,
 	minHealthySeconds = 90,
 	pingStallDetect = true,
@@ -753,6 +753,21 @@ function M.Rejoin.Go(reason)
 	end)
 end
 
+-- A full server is not a reason to stop: it is a reason to pick another
+-- one. Observed as "Requested experience is full" when rejoining the
+-- same JobId we were just dropped from.
+function M.Rejoin.OnTeleportFailure(message)
+	local text = tostring(message or "")
+	if string.find(text, "full", 1, true) ~= nil
+		or string.find(text, "Full", 1, true) ~= nil then
+		if UP.Cfg.rejoinMode ~= "new" then
+			UP.Log("rejoin", "that server is full - switching to a different one for this attempt")
+			UP.Cfg.rejoinMode = "new"
+			pcall(UP.Save)
+		end
+	end
+end
+
 -- Disconnect detection. The error prompt lives in CoreGui and its path
 -- has moved between Roblox versions, so every step is gated and a
 -- failure here disables only this detector.
@@ -785,6 +800,7 @@ function M.Disconnect.Start()
 	pcall(function()
 		TeleportService.TeleportInitFailed:Connect(function(player, result, message)
 			UP.Log("disconnect", "teleport init failed: " .. tostring(message))
+			M.Rejoin.OnTeleportFailure(message)
 			M.Rejoin.inFlight = false
 			M.Rejoin.Go("teleport failed")
 		end)
@@ -828,11 +844,36 @@ M.Autoexec.Candidates = {
 	"autoexec",
 	"Autoexec",
 	"AutoExec",
+	"AUTOEXEC",
 	"auto exec",
+	"auto_exec",
 	"autoexecute",
+	"autoexecs",
+	"AutoExecute",
 	"workspace/autoexec",
 	"scripts/autoexec",
+	"Scripts/autoexec",
+	"autoexec/scripts",
 }
+
+-- Some executors only create the folder the first time you use their own
+-- autoexec feature, so there is nothing to find on a clean install. If
+-- none of the names above exists, make the usual one rather than
+-- refusing - a stray empty folder is cheap, a dead switch is not.
+function M.Autoexec.EnsureFolder()
+	if F.makefolder == nil or F.isfolder == nil then return nil end
+	local found = M.Autoexec.Folder()
+	if found ~= nil then return found end
+	local ok = pcall(function() F.makefolder("autoexec") end)
+	if ok then
+		local now = M.Autoexec.Folder()
+		if now ~= nil then
+			UP.Log("autoexec", "no autoexec folder existed, created one")
+			return now
+		end
+	end
+	return nil
+end
 
 M.Autoexec.FileName = "uptime_autoexec.lua"
 -- Anyone who flipped the switch before the rename has this sitting there.
@@ -904,8 +945,10 @@ function M.Autoexec.Blocker()
 	if F.writefile == nil or F.isfolder == nil or F.isfile == nil then
 		return "your executor does not give scripts file access"
 	end
-	if M.Autoexec.Folder() == nil then
-		return "no autoexec folder found next to your executor"
+	-- Checks only. Blocker runs every time the Status line is drawn, so it
+	-- must not have side effects - creating the folder belongs in Install.
+	if M.Autoexec.Folder() == nil and F.makefolder == nil then
+		return "no autoexec folder next to your executor, and none can be created"
 	end
 	if M.Autoexec.SelfUrl() == "" then
 		return "SELF_URL is not set in this copy of the script"
@@ -918,6 +961,10 @@ function M.Autoexec.Install()
 	if blocker ~= nil then
 		UP.Log("autoexec", "cannot install: " .. blocker)
 		return false, blocker
+	end
+	if M.Autoexec.EnsureFolder() == nil then
+		UP.Log("autoexec", "cannot install: no autoexec folder and none could be created")
+		return false, "no autoexec folder next to your executor, and one could not be created"
 	end
 	local path = M.Autoexec.Path()
 	local body = table.concat({
@@ -1156,6 +1203,7 @@ function M.Ram.Sweep(manual)
 	M.Ram.freed = counts
 
 	local after = M.MemGuard.CurrentMb()
+	M.Ram.lastDelta = before - after
 	local parts = {}
 	for k, v in pairs(counts) do
 		parts[#parts + 1] = k .. "=" .. tostring(v)
@@ -1168,20 +1216,47 @@ function M.Ram.Sweep(manual)
 	return before, after
 end
 
+-- Measured on a real session, repeat sweeps freed nothing: the game
+-- recreates what we strip, and Roblox does not hand the memory back. So
+-- the sweeper watches its own results and stops rather than spending CPU
+-- on it forever. One manual sweep still runs whenever asked.
+M.Ram.uselessSweeps = 0
+M.Ram.paused = false
+M.Ram.UselessLimit = 5
+M.Ram.WorthwhileMb = 20
+
 function M.Ram.StartSweeper()
 	if M.Ram.sweeping then return end
 	M.Ram.sweeping = true
 	task.spawn(function()
 		while M.Ram.sweeping do
 			local every = tonumber(UP.Cfg.resweepSeconds) or 120
-			if every <= 0 then
+			if every <= 0 or M.Ram.paused then
 				task.wait(10)
 			else
 				task.wait(every)
 				pcall(M.Ram.Sweep, false)
+				local freed = tonumber(M.Ram.lastDelta) or 0
+				if freed < M.Ram.WorthwhileMb then
+					M.Ram.uselessSweeps = M.Ram.uselessSweeps + 1
+					if M.Ram.uselessSweeps >= M.Ram.UselessLimit then
+						M.Ram.paused = true
+						UP.Log("ram", string.format(
+							"%d sweeps in a row freed under %dMb - this game does not give the memory back, pausing the timer. Sweep now still works.",
+							M.Ram.uselessSweeps, M.Ram.WorthwhileMb))
+					end
+				else
+					M.Ram.uselessSweeps = 0
+				end
 			end
 		end
 	end)
+end
+
+function M.Ram.ResumeSweeper()
+	M.Ram.paused = false
+	M.Ram.uselessSweeps = 0
+	UP.Log("ram", "sweep timer resumed")
 end
 
 function M.Ram.StopSweeper()
@@ -1500,15 +1575,35 @@ function M.Crash.DetectPreviousCrash()
 	return false
 end
 
+-- ScriptContext.Error catches everything the client throws, and a busy
+-- game throws constantly - the panel fills with the game's own errors
+-- and ours are lost in it. Rate limited, and ours are marked.
+M.Crash.errorsThisMinute = 0
+M.Crash.errorMinute = 0
+
 function M.Crash.StartErrorLog()
 	if not UP.Cfg.logErrors then return end
 	pcall(function()
 		local ScriptContext = game:GetService("ScriptContext")
 		ScriptContext.Error:Connect(function(message, trace, src)
-			UP.Log("error", tostring(message))
+			local minute = math.floor(os.time() / 60)
+			if minute ~= M.Crash.errorMinute then
+				M.Crash.errorMinute = minute
+				M.Crash.errorsThisMinute = 0
+			end
+			M.Crash.errorsThisMinute = M.Crash.errorsThisMinute + 1
+			if M.Crash.errorsThisMinute == 11 then
+				UP.Log("error", "...more than 10 errors this minute, holding the rest back")
+				return
+			end
+			if M.Crash.errorsThisMinute > 10 then return end
+			local text = tostring(message)
+			local mine = string.find(text, "Uptime", 1, true) ~= nil
+				or string.find(tostring(trace), "Uptime", 1, true) ~= nil
+			UP.Log("error", (mine and "[ours] " or "[game] ") .. text)
 		end)
 	end)
-	UP.Log("crash", "logging script errors")
+	UP.Log("crash", "logging script errors (the game's included)")
 end
 
 function M.Crash.StartEmergencyGuard()
@@ -1721,6 +1816,25 @@ end
 
 local E = {}
 
+-- Rayfield's element:Set() fires that element's Callback again. A
+-- callback that corrects its own control therefore calls itself:
+-- Callback -> Set -> Callback -> Set, until the stack dies. Seen in the
+-- wild as "Callback Error :732: stack overflow". Anything that sets its
+-- own control wraps the Set in this.
+local reentry = {}
+local function setQuietly(key, element, value)
+	if reentry[key] then return end
+	reentry[key] = true
+	pcall(function() element:Set(value) end)
+	reentry[key] = false
+end
+local function guarded(key, fn)
+	return function(...)
+		if reentry[key] then return end
+		return fn(...)
+	end
+end
+
 local function note(title, content, seconds)
 	if Rayfield == nil then return end
 	pcall(function()
@@ -1753,16 +1867,27 @@ local function numField(tab, opts)
 	local label = opts.ShortName or opts.Name
 	local last = opts.Current
 	local input
+	-- Same trap as the toggles: writing the cleaned-up number back into
+	-- the box re-fires this callback, which cleans it up and writes it
+	-- back again. On a phone that is every numeric field in the menu.
+	local busy = false
+	local function writeBack(text)
+		if busy then return end
+		busy = true
+		pcall(function() input:Set(text) end)
+		busy = false
+	end
 	input = tab:CreateInput({
 		Name = label .. "  (" .. tostring(lo) .. "-" .. tostring(hi) .. " " .. tostring(opts.Suffix or "") .. ")",
 		CurrentValue = tostring(opts.Current),
 		PlaceholderText = tostring(opts.Current),
 		RemoveTextAfterFocusLost = false,
 		Callback = function(text)
+			if busy then return end
 			local n = tonumber(text)
 			if n == nil then
 				note(label, "Numbers only", 3)
-				pcall(function() input:Set(tostring(last)) end)
+				writeBack(tostring(last))
 				return
 			end
 			if n < lo then n = lo end
@@ -1771,13 +1896,13 @@ local function numField(tab, opts)
 			if inc > 0 then n = math.floor(n / inc + 0.5) * inc end
 			last = n
 			opts.Callback(n)
-			pcall(function() input:Set(tostring(n)) end)
+			writeBack(tostring(n))
 		end,
 	})
 	return {
 		Set = function(_, v)
 			last = v
-			pcall(function() input:Set(tostring(v)) end)
+			writeBack(tostring(v))
 		end,
 	}
 end
@@ -1792,6 +1917,8 @@ local function statusText()
 		"AFK pokes  : " .. tostring(UP.Stats.afkPokes or 0),
 		"Memory     : " .. string.format("%.0f Mb", mb),
 		"Perf mode  : " .. tostring(UP.M.Perf.applied),
+		"Sweeps     : " .. (UP.M.Ram.paused and "paused, not freeing anything"
+			or ("last freed " .. string.format("%.0f Mb", tonumber(UP.M.Ram.lastDelta) or 0))),
 		"Platform   : " .. UP.M.Ram.Platform(),
 		"Crashes    : " .. tostring(UP.Stats.crashes or 0),
 		"Dropouts   : " .. tostring(UP.Stats.dropouts or 0) .. " (connection)  " ..
@@ -1976,22 +2103,22 @@ local function buildUI()
 	E.autoexec = UpTab:CreateToggle({
 		Name = lbl("Start automatically every time I join", "Start automatically"),
 		CurrentValue = UP.M.Autoexec.Installed(),
-		Callback = function(v)
+		Callback = guarded("autoexec", function(v)
 			if v then
 				local ok, why = UP.M.Autoexec.Install()
 				if ok then
 					note("Auto start", "On. This will run by itself from now on.", 4)
 				else
 					note("Auto start", "Could not turn on: " .. tostring(why), 7)
-					pcall(function() E.autoexec:Set(false) end)
+					setQuietly("autoexec", E.autoexec, false)
 				end
 			else
 				local ok = UP.M.Autoexec.Remove()
 				note("Auto start", ok and "Off." or "Could not remove the file - delete it by hand.", 5)
-				pcall(function() E.autoexec:Set(UP.M.Autoexec.Installed()) end)
+				setQuietly("autoexec", E.autoexec, UP.M.Autoexec.Installed())
 			end
 			pcall(function() E.status:Set({Title = "Session", Content = statusText()}) end)
-		end,
+		end),
 	})
 
 	UpTab:CreateParagraph({
@@ -2142,7 +2269,7 @@ local function buildUI()
 	E.stop3dRendering = RamTab:CreateToggle({
 		Name = lbl("Stop drawing the game entirely", "Stop drawing"),
 		CurrentValue = UP.Cfg.stop3dRendering,
-		Callback = function(v)
+		Callback = guarded("stop3d", function(v)
 			UP.Cfg.stop3dRendering = v
 			save()
 			local worked = UP.M.Ram.Set3d(not v)
@@ -2150,11 +2277,11 @@ local function buildUI()
 				note("RAM", "Your executor is not allowed to do this one. Everything else still works.", 7)
 				UP.Cfg.stop3dRendering = false
 				save()
-				pcall(function() E.stop3dRendering:Set(false) end)
+				setQuietly("stop3d", E.stop3dRendering, false)
 			elseif v then
 				note("RAM", "Screen goes black. The game keeps running. Turn off to see it again.", 7)
 			end
-		end,
+		end),
 	})
 
 	E.resweepSeconds = numField(RamTab, {
@@ -2163,6 +2290,14 @@ local function buildUI()
 		Range = {0, 900}, Increment = 10, Suffix = "s",
 		Current = UP.Cfg.resweepSeconds,
 		Callback = function(v) UP.Cfg.resweepSeconds = v save() end,
+	})
+
+	RamTab:CreateButton({
+		Name = lbl("Restart the sweep timer", "Resume sweeps"),
+		Callback = function()
+			UP.M.Ram.ResumeSweeper()
+			note("RAM", "Sweep timer running again", 3)
+		end,
 	})
 
 	RamTab:CreateButton({
@@ -2213,7 +2348,7 @@ local function buildUI()
 	})
 
 	E.logErrors = CrashTab:CreateToggle({
-		Name = lbl("Write script errors to the log", "Log errors"),
+		Name = lbl("Log script errors (noisy - includes the game's own)", "Log errors"),
 		CurrentValue = UP.Cfg.logErrors,
 		Callback = function(v) UP.Cfg.logErrors = v save() end,
 	})
