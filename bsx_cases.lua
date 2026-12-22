@@ -1,5 +1,5 @@
 --[[
-	BloxStrike Case Module V1.04
+	BloxStrike Case Module V1.05
 	Auto-buys and auto-opens cases, reports to a Discord bot, and takes
 	commands back from it.
 
@@ -33,7 +33,7 @@ if _G.BSX_CASES_RUNNING and not _G.BSX_CASES_DEBUG then
 end
 _G.BSX_CASES_RUNNING = true
 
-local VERSION = "1.04"
+local VERSION = "1.05"
 
 --// ---- services ---------------------------------------------------
 
@@ -362,8 +362,11 @@ function G.Credits()
 		end
 		if type(v) == "table" then
 			for _, inner in ipairs(G.CreditKeys) do
-				local n2 = tonumber(v[inner])
-				if n2 ~= nil then
+				-- A game table can carry a metatable that errors on an
+				-- unknown index, which would throw straight out of the
+				-- reader and leave the rest of a pass undone.
+				local okIdx, n2 = pcall(function() return tonumber(v[inner]) end)
+				if okIdx and n2 ~= nil then
 					G.creditKey = key
 					BSX.Log("credits", "reading credits from DataController '" .. key .. "." .. inner .. "'")
 					G.creditSubKey = inner
@@ -487,7 +490,18 @@ end
 -- nothing here may ever touch Rayfield - it leaves results in BSX.Mail
 -- and the UI loop picks them up.
 
+-- Each field is read under its own pcall. V1.03 read them in sequence
+-- and an error in the credits hunt left storeRemotes reporting -1
+-- forever, which looked like a missing Store folder that was there all
+-- along.
 function G.ReadOnce()
+	pcall(G.ReadCases)
+	pcall(G.ReadCredits)
+	pcall(G.ReadStore)
+	BSX.Mail.lastRead = os.time()
+end
+
+function G.ReadCases()
 	local list = G.CaseList()
 	if #list > 0 then
 		BSX.Mail.cases = list
@@ -501,21 +515,23 @@ function G.ReadOnce()
 		BSX.Mail.caseNames = names
 		BSX.Mail.casesDirty = true
 	end
+end
 
+function G.ReadCredits()
 	local credits = G.Credits()
 	BSX.Mail.credits = credits
 	BSX.Mail.creditsKnown = credits ~= nil
+end
 
+function G.ReadStore()
 	local store = G.StoreFolder()
 	if store == nil then
 		BSX.Mail.storeRemotes = 0
-	else
-		local n = 0
-		for _ in ipairs(store:GetChildren()) do n = n + 1 end
-		BSX.Mail.storeRemotes = n
+		return
 	end
-
-	BSX.Mail.lastRead = os.time()
+	local n = 0
+	for _ in ipairs(store:GetChildren()) do n = n + 1 end
+	BSX.Mail.storeRemotes = n
 end
 
 G.readerRunning = false
