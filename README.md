@@ -1,13 +1,21 @@
-# Uptime — universal AFK keeper for Roblox
+# Uptime V2.00 — one loader
 
-Keeps a Roblox session alive while you are away. **Works in any game.**
+Keeps a Roblox session alive while you are away, in any game, and adds
+extra tabs when it recognises the game you are in.
 
 It does not play the game. Whatever script you use for that still does
-the playing; this one stops you getting kicked for idling, puts you back
-in after a disconnect or a crash, waits out an internet outage, and keeps
-several windows from overwriting each other's settings.
+the playing; this stops you getting kicked, puts you back after a
+disconnect or a crash, waits out an internet outage, and keeps several
+windows from overwriting each other's settings.
 
-Free to use and share.
+**Universal tabs** — Status, Uptime, Perf, RAM, Emulator, Schedule,
+Crash, Instance.
+
+**BloxStrike tabs**, added automatically when you are in BloxStrike —
+Cases, Buy, Limits, Learn, Bot. Buys and opens cases and talks to a
+Discord bot through the relay in the BSX download.
+
+One loadstring for all of it. Free to use and share.
 
 ## Setup
 
@@ -198,18 +206,12 @@ account, so running ten windows does not make them overwrite each other.
 
 ---
 
-## bsx_cases.lua — BloxStrike cases
+## bsx_cases.lua
 
-Buys and opens BloxStrike cases, reports to a Discord bot, and takes
-commands back from it. Needs the `bot/` relay running; see the separate
-BSX README in that download.
-
-```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/TheGillyScripter0/Bee-swarm-infinite-yield-modification-/main/bsx_cases.lua"))()
-```
-
-Open the **Learn** tab first and buy one case by hand — the script
-records what the game sent and reuses it. Once per account.
+Superseded by V2.00 — the BloxStrike tabs are built into `uptime.lua`
+now and appear on their own when you are in that game. The standalone
+file still works if you prefer it separate; loading both is harmless,
+the second one just stops itself.
 
 ## Also in this repo
 
