@@ -198,6 +198,19 @@ account, so running ten windows does not make them overwrite each other.
 
 ---
 
+## bsx_cases.lua — BloxStrike cases
+
+Buys and opens BloxStrike cases, reports to a Discord bot, and takes
+commands back from it. Needs the `bot/` relay running; see the separate
+BSX README in that download.
+
+```lua
+loadstring(game:HttpGet("https://raw.githubusercontent.com/TheGillyScripter0/Bee-swarm-infinite-yield-modification-/main/bsx_cases.lua"))()
+```
+
+Open the **Learn** tab first and buy one case by hand — the script
+records what the game sent and reuses it. Once per account.
+
 ## Also in this repo
 
 `Infinite yield modified v1.00` — a copy of Infinite Yield with its
