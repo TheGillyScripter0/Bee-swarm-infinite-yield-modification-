@@ -1,5 +1,5 @@
 --[[
-	BloxStrike Case Module V1.03
+	BloxStrike Case Module V1.04
 	Auto-buys and auto-opens cases, reports to a Discord bot, and takes
 	commands back from it.
 
@@ -33,7 +33,7 @@ if _G.BSX_CASES_RUNNING and not _G.BSX_CASES_DEBUG then
 end
 _G.BSX_CASES_RUNNING = true
 
-local VERSION = "1.03"
+local VERSION = "1.04"
 
 --// ---- services ---------------------------------------------------
 
@@ -1440,8 +1440,14 @@ local function boot()
 		if BSX.Cfg.learnedPurchase == "" or BSX.Cfg.learnedOpen == "" then
 			BSX.Log("boot", "nothing learned yet - open the Learn tab before using Buy")
 		end
-		task.wait(1)
-		if BSX.Mail.storeRemotes == 0 then
+		-- Wait for the reader's first pass rather than a fixed second,
+		-- or the summary prints mid-read and reports -1 remotes.
+		local waited = 0
+		while BSX.Mail.lastRead == 0 and waited < 10 do
+			task.wait(0.25)
+			waited = waited + 0.25
+		end
+		if BSX.Mail.storeRemotes <= 0 then
 			BSX.Log("boot", "NetworkRemotes.Store not found - wrong game, or it moved")
 		else
 			BSX.Log("boot", "store remotes: " .. tostring(BSX.Mail.storeRemotes) ..
