@@ -58,6 +58,37 @@ Keeps you in the game.
 - **Server tries** — how many times to retry that lookup before giving
   up. If it does give up, you still get put back into the same place
   rather than left sitting there, and the log says so.
+
+### Watchdog tab
+
+Two things the other checks miss.
+
+When your internet drops, Roblox does not always put an error on screen
+— sometimes the window just sits there connected to nothing. The other
+detectors stand down during an outage because they assume something
+else is handling it. This is the something else.
+
+- **Watchdog on** — the master switch for both of the below.
+- **Rejoin when the internet comes back** — after a real outage, rejoin,
+  because the session will not have survived it.
+- **How long the internet has to be gone first** — default 20s. A
+  three-second dip does not kill a session and the client rides it out;
+  past twenty seconds the server has almost certainly dropped you.
+  Raise it if your connection dips often, lower it if you come back to
+  dead windows. The log says which way it went each time.
+  Needs **Check internet** on, in the Uptime tab.
+- **Check the join worked** — a rejoin can land you at the menu, stall
+  on the loading screen, or put you in with no character. Without this
+  the script would report itself running while you are nowhere.
+- **Wait this long before checking** — default 30s. Everything it looks
+  at is briefly false during a normal join, so checking too early would
+  fail every one. Raise it on a slow connection or a heavy game.
+- **Give up after** — default 90s. If the session has not come up by
+  then it is written off and rejoined.
+
+What counts as being in: your character exists and has a root part, the
+game reports itself loaded, and the ping is still moving. The Status
+tab shows the verdict for the join you are in now.
 - **Give up after** — stop trying after this many failed rejoins. `0`
   means never give up.
 - **Start automatically** — one switch. Writes a small file into your

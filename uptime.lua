@@ -1,5 +1,5 @@
 --[[
-	Uptime V1.14
+	Uptime V1.15
 	24/7 AFK stability companion. Works in any Roblox game.
 
 	Runs ALONGSIDE whatever script actually plays the game. This one does
@@ -20,7 +20,7 @@ if _G.UPTIME_RUNNING and not _G.UPTIME_DEBUG then
 end
 _G.UPTIME_RUNNING = true
 
-local VERSION = "1.14"
+local VERSION = "1.15"
 
 --// ---- EDIT THIS ONE LINE IN YOUR HOSTED COPY -----------------------
 -- The raw URL this file is served from. It is queued through
@@ -116,6 +116,13 @@ UP.Defaults = {
 	rejoinDelay = 10,
 	rejoinMode = "same",
 	alwaysNewServer = false,
+
+	watchdog = true,
+	rejoinAfterOutage = true,
+	outageRejoinSeconds = 20,
+	verifyJoin = true,
+	joinGraceSeconds = 30,
+	joinVerifySeconds = 90,
 	serverHopTries = 3,
 	rejoinMaxRetries = 0,
 
@@ -169,6 +176,12 @@ UP.SharedKeys = {
 	rejoinDelay = true,
 	rejoinMode = true,
 	alwaysNewServer = true,
+	watchdog = true,
+	rejoinAfterOutage = true,
+	outageRejoinSeconds = true,
+	verifyJoin = true,
+	joinGraceSeconds = true,
+	joinVerifySeconds = true,
 	serverHopTries = true,
 	rejoinMaxRetries = true,
 	perfMode = true,
@@ -382,6 +395,8 @@ function UP.LoadProfile()
 		lastBoot = 0,
 		totalUptimeSeconds = 0,
 		crashes = 0,
+		badJoins = 0,
+		outageRejoins = 0,
 		shortSessions = 0,
 		dropouts = 0,
 		lastAlive = 0,
@@ -1512,6 +1527,133 @@ function M.Link.StallSeconds()
 	return os.time() - M.Link.lastChange
 end
 
+--// ---- watchdog ------------------------------------------------------
+-- Two jobs the other detectors do not cover.
+--
+-- One: an internet outage. The ping-stall detector stands down while the
+-- connection is down, because the outage path is supposed to own that -
+-- but the outage path only runs once a rejoin has already been asked
+-- for. Nothing asks. So a dropped connection with no error prompt left
+-- the window sitting there dead. This watches for the connection coming
+-- back after a real outage and treats the session as gone.
+--
+-- Two: whether the rejoin actually worked. A teleport can land at the
+-- menu, stall on the loading screen, or put the character nowhere. The
+-- script would report itself running the whole time.
+
+M.Watch = {running = false, verifying = false, joinedAt = 0, verdict = "not checked yet"}
+
+function M.Watch.SessionLooksAlive()
+	-- Each of these can be false for a moment during a normal join, so
+	-- they are only meaningful after the grace period.
+	local reasons = {}
+
+	local plr = LocalPlayer
+	if plr == nil then
+		reasons[#reasons + 1] = "no LocalPlayer"
+		return false, reasons
+	end
+
+	local char = plr.Character
+	if char == nil then
+		reasons[#reasons + 1] = "no character"
+	else
+		local root = char:FindFirstChild("HumanoidRootPart")
+		if root == nil then reasons[#reasons + 1] = "no root part" end
+	end
+
+	local loaded = true
+	pcall(function() loaded = game:IsLoaded() end)
+	if not loaded then reasons[#reasons + 1] = "game not loaded" end
+
+	-- A readable ping means the client is still talking to a server.
+	if M.Link.available == true then
+		local stall = M.Link.StallSeconds()
+		if stall >= 0 and stall > (tonumber(UP.Cfg.pingStallSeconds) or 45) then
+			reasons[#reasons + 1] = "ping frozen for " .. tostring(stall) .. "s"
+		end
+	end
+
+	return #reasons == 0, reasons
+end
+
+-- Runs once per session, a little after boot.
+function M.Watch.VerifyJoin()
+	if not UP.Cfg.verifyJoin or not UP.Cfg.watchdog then return end
+	if M.Watch.verifying then return end
+	M.Watch.verifying = true
+	M.Watch.joinedAt = os.time()
+
+	task.spawn(function()
+		local grace = math.max(5, tonumber(UP.Cfg.joinGraceSeconds) or 30)
+		task.wait(grace)
+
+		local deadline = os.time() + math.max(10, tonumber(UP.Cfg.joinVerifySeconds) or 90)
+		local lastReasons = {"not checked"}
+		while os.time() < deadline do
+			local alive, reasons = M.Watch.SessionLooksAlive()
+			if alive then
+				M.Watch.verdict = "in, verified after " .. UP.FormatSeconds(os.time() - M.Watch.joinedAt)
+				UP.Log("watchdog", M.Watch.verdict)
+				M.Watch.verifying = false
+				return
+			end
+			lastReasons = reasons
+			task.wait(5)
+		end
+
+		UP.Stats.badJoins = (UP.Stats.badJoins or 0) + 1
+		M.Watch.verdict = "never came up: " .. table.concat(lastReasons, ", ")
+		UP.Log("watchdog", "this join never came up (" .. table.concat(lastReasons, ", ") ..
+			") - treating it as a failed join")
+		pcall(UP.SaveProfile)
+		M.Watch.verifying = false
+		M.Rejoin.Go("join never came up")
+	end)
+end
+
+-- Watches the connection itself rather than waiting for Roblox to say
+-- something. A short blip is not worth a rejoin; a real outage means the
+-- session is almost certainly gone even if nothing on screen says so.
+function M.Watch.StartConnectionWatch()
+	if M.Watch.running then return end
+	M.Watch.running = true
+	task.spawn(function()
+		local wasOffline = false
+		local offlineFor = 0
+		while M.Watch.running do
+			task.wait(5)
+			if UP.Cfg.watchdog and UP.Cfg.rejoinAfterOutage and UP.Cfg.checkInternet then
+				if not M.Net.online then
+					wasOffline = true
+					offlineFor = M.Net.OfflineSeconds()
+				elseif wasOffline then
+					wasOffline = false
+					local threshold = math.max(5, tonumber(UP.Cfg.outageRejoinSeconds) or 20)
+					if offlineFor >= threshold then
+						UP.Stats.outageRejoins = (UP.Stats.outageRejoins or 0) + 1
+						pcall(UP.SaveProfile)
+						UP.Log("watchdog", string.format(
+							"internet was gone for %s - the session will not have survived that, rejoining",
+							UP.FormatSeconds(offlineFor)))
+						M.Rejoin.Go("internet outage")
+					else
+						UP.Log("watchdog", string.format(
+							"internet blipped for %ds, under the %ds threshold - leaving it alone",
+							offlineFor, threshold))
+					end
+					offlineFor = 0
+				end
+			end
+		end
+	end)
+	UP.Log("watchdog", "watching the connection and the join")
+end
+
+function M.Watch.Stop()
+	M.Watch.running = false
+end
+
 --// ---- anti crash ----------------------------------------------------
 -- Three different jobs under one heading: stop the client doing work it
 -- does not need, notice when it died, and refuse to loop forever if it
@@ -1962,6 +2104,12 @@ local function statusText()
 		"Breaker    : " .. (UP.Stats.breakerTripped == true and "TRIPPED - not rejoining" or "ok"),
 		"Rejoin to  : " .. (UP.Cfg.alwaysNewServer and "a different server" or "the same server"),
 		"Internet   : " .. (UP.M.Net.online and "up" or ("DOWN for " .. UP.FormatSeconds(UP.M.Net.OfflineSeconds()))),
+		"Watchdog   : " .. (UP.Cfg.watchdog and "on" or "off") ..
+			(UP.Stats.outageRejoins ~= nil and UP.Stats.outageRejoins > 0
+				and ("  (" .. tostring(UP.Stats.outageRejoins) .. " outage rejoins)") or ""),
+		"This join  : " .. tostring(UP.M.Watch.verdict) ..
+			((UP.Stats.badJoins ~= nil and UP.Stats.badJoins > 0)
+				and ("  (" .. tostring(UP.Stats.badJoins) .. " failed before)") or ""),
 		"Server link: " .. (UP.M.Link.available ~= true and "ping unreadable"
 			or ("ping moved " .. tostring(UP.M.Link.StallSeconds()) .. "s ago")),
 		"Stagger    : " .. tostring(UP.M.StaggerOffset()) .. "s",
@@ -2199,6 +2347,95 @@ local function buildUI()
 	})
 
 	---- Performance -------------------------------------------------
+
+	---- Watchdog ----------------------------------------------------
+
+	local WatchTab = Window:CreateTab("Watchdog", 4483362458)
+
+	WatchTab:CreateParagraph({
+		Title = "What this is for",
+		Content = "Two things the other checks miss.\n\nWhen your internet drops, Roblox does not always put an error on screen - sometimes the window just sits there, connected to nothing. The other detectors stand down during an outage because they assume something else is handling it. This is the something else: it watches the connection itself, and when it comes back after a real outage it rejoins, because the session will not have survived.\n\nThe second thing is checking you actually landed. A rejoin can drop you at the menu, stall on the loading screen, or put you in with no character. Without this the script would sit there reporting itself happily running while you are nowhere. It waits for the session to settle, then confirms you are really in, and rejoins again if you are not.",
+	})
+
+	E.watchdog = WatchTab:CreateToggle({
+		Name = lbl("Watchdog on", "Watchdog"),
+		CurrentValue = UP.Cfg.watchdog,
+		Callback = guarded("watchdog", function(v)
+			UP.Cfg.watchdog = v
+			save()
+			if v then UP.M.Watch.StartConnectionWatch() else UP.M.Watch.Stop() end
+		end),
+	})
+
+	WatchTab:CreateSection("After an internet drop")
+
+	E.rejoinAfterOutage = WatchTab:CreateToggle({
+		Name = lbl("Rejoin when the internet comes back", "Rejoin after outage"),
+		CurrentValue = UP.Cfg.rejoinAfterOutage,
+		Callback = guarded("rejoinAfterOutage", function(v)
+			UP.Cfg.rejoinAfterOutage = v
+			save()
+		end),
+	})
+
+	E.outageRejoinSeconds = numField(WatchTab, {
+		Name = "How long the internet has to be gone first",
+		ShortName = "Outage length",
+		Range = {5, 300}, Increment = 5, Suffix = "s",
+		Current = UP.Cfg.outageRejoinSeconds,
+		Callback = function(v) UP.Cfg.outageRejoinSeconds = v save() end,
+	})
+
+	WatchTab:CreateParagraph({
+		Title = "Why there is a threshold",
+		Content = "Your wifi dipping for three seconds does not kill a Roblox session - the client rides that out. Rejoining every time would cost you more than it saves. Past about twenty seconds the server has almost certainly dropped you, whatever the screen says.\n\nIf your connection drops often but briefly, raise this. If you come back to dead windows, lower it. The log says which way it went each time, so you can tune it off what actually happened rather than guessing.\n\nThis needs Check internet on, in the Uptime tab - that is what does the looking.",
+	})
+
+	WatchTab:CreateSection("Checking you actually got in")
+
+	E.verifyJoin = WatchTab:CreateToggle({
+		Name = lbl("Check the join worked", "Check join"),
+		CurrentValue = UP.Cfg.verifyJoin,
+		Callback = guarded("verifyJoin", function(v)
+			UP.Cfg.verifyJoin = v
+			save()
+		end),
+	})
+
+	E.joinGraceSeconds = numField(WatchTab, {
+		Name = "Wait this long before checking",
+		ShortName = "Settle time",
+		Range = {5, 180}, Increment = 5, Suffix = "s",
+		Current = UP.Cfg.joinGraceSeconds,
+		Callback = function(v) UP.Cfg.joinGraceSeconds = v save() end,
+	})
+
+	E.joinVerifySeconds = numField(WatchTab, {
+		Name = "Give up after",
+		ShortName = "Give up after",
+		Range = {10, 600}, Increment = 10, Suffix = "s",
+		Current = UP.Cfg.joinVerifySeconds,
+		Callback = function(v) UP.Cfg.joinVerifySeconds = v save() end,
+	})
+
+	WatchTab:CreateParagraph({
+		Title = "What counts as being in",
+		Content = "Your character exists and has a root part, the game reports itself loaded, and the ping is still moving. All of those are briefly false during a normal join, which is what the settle time is for - checking too early would fail every join.\n\nAfter the settle time it rechecks every five seconds until it is satisfied or runs out. If it runs out it writes down what was still missing and rejoins. The Status tab shows the verdict for the join you are in now.\n\nOn a slow connection or a heavy game, raise the settle time. The default assumes you are in within half a minute.",
+	})
+
+	WatchTab:CreateButton({
+		Name = "Check right now",
+		Callback = function()
+			local alive, reasons = UP.M.Watch.SessionLooksAlive()
+			if alive then
+				note("Watchdog", "You are in. Everything it looks at is healthy.", 5)
+			else
+				note("Watchdog", "Not healthy: " .. table.concat(reasons, ", "), 7)
+			end
+			UP.Log("watchdog", alive and "manual check: in"
+				or ("manual check: " .. table.concat(reasons, ", ")))
+		end,
+	})
 
 	local PerfTab = Window:CreateTab("Perf", 4483362458)
 
@@ -2603,6 +2840,12 @@ local function buildUI()
 		pcall(function() E.rejoinDelay:Set(UP.Cfg.rejoinDelay) end)
 		pcall(function() E.serverHopTries:Set(UP.Cfg.serverHopTries) end)
 		pcall(function() setQuietly("alwaysNew", E.alwaysNewServer, UP.Cfg.alwaysNewServer) end)
+		pcall(function() setQuietly("watchdog", E.watchdog, UP.Cfg.watchdog) end)
+		pcall(function() setQuietly("rejoinAfterOutage", E.rejoinAfterOutage, UP.Cfg.rejoinAfterOutage) end)
+		pcall(function() setQuietly("verifyJoin", E.verifyJoin, UP.Cfg.verifyJoin) end)
+		pcall(function() E.outageRejoinSeconds:Set(UP.Cfg.outageRejoinSeconds) end)
+		pcall(function() E.joinGraceSeconds:Set(UP.Cfg.joinGraceSeconds) end)
+		pcall(function() E.joinVerifySeconds:Set(UP.Cfg.joinVerifySeconds) end)
 		pcall(function() E.rejoinMaxRetries:Set(UP.Cfg.rejoinMaxRetries) end)
 		pcall(function() E.fpsCap:Set(UP.Cfg.fpsCap) end)
 		pcall(function() E.unloadTextures:Set(UP.Cfg.unloadTextures) end)
@@ -2703,6 +2946,8 @@ local function boot()
 	UP.M.Crash.StartErrorLog()
 	UP.M.Crash.StartEmergencyGuard()
 	UP.M.Net.StartMonitor()
+	UP.M.Watch.StartConnectionWatch()
+	UP.M.Watch.VerifyJoin()
 	UP.M.Link.StartWatch()
 	if UP.Cfg.hideRobloxUi then UP.M.Crash.HideRobloxUi(true) end
 	if UP.Cfg.killNewEffects then UP.M.Crash.KillNewEffects(true) end
