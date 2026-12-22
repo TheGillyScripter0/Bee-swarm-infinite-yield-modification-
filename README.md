@@ -1,21 +1,13 @@
-# Uptime V2.01 — one loader
+# Uptime — universal AFK keeper for Roblox
 
-Keeps a Roblox session alive while you are away, in any game, and adds
-extra tabs when it recognises the game you are in.
+Keeps a Roblox session alive while you are away. **Works in any game.**
 
 It does not play the game. Whatever script you use for that still does
-the playing; this stops you getting kicked, puts you back after a
-disconnect or a crash, waits out an internet outage, and keeps several
-windows from overwriting each other's settings.
+the playing; this stops you getting kicked for idling, puts you back in
+after a disconnect or a crash, waits out an internet outage, and keeps
+several windows from overwriting each other's settings.
 
-**Universal tabs** — Status, Uptime, Perf, RAM, Emulator, Schedule,
-Crash, Instance.
-
-**BloxStrike tabs**, added automatically when you are in BloxStrike —
-Cases, Buy, Limits, Learn, Bot. Buys and opens cases and talks to a
-Discord bot through the relay in the BSX download.
-
-One loadstring for all of it. Free to use and share.
+Free to use and share.
 
 ## Setup
 
@@ -58,8 +50,14 @@ Keeps you in the game.
 - **Anti AFK** — stops Roblox kicking you for standing still. Leave on.
 - **Auto rejoin** — puts you back in if you get disconnected. Leave on.
 - **Rejoin delay** — how long to wait before going back in.
-- **Rejoin into** — `same` goes back to the server you were in, `new`
-  finds a different one.
+- **Different server** — with this on, *every* way of being
+  disconnected puts you in a different server: kicked, dropped, server
+  shut down, memory ceiling, scheduled restart, or the Rejoin button.
+  It asks Roblox for the public server list and picks one at random
+  that is not the one you left and is not full.
+- **Server tries** — how many times to retry that lookup before giving
+  up. If it does give up, you still get put back into the same place
+  rather than left sitting there, and the log says so.
 - **Give up after** — stop trying after this many failed rejoins. `0`
   means never give up.
 - **Start automatically** — one switch. Writes a small file into your
@@ -208,10 +206,9 @@ account, so running ten windows does not make them overwrite each other.
 
 ## bsx_cases.lua
 
-Superseded by V2.00 — the BloxStrike tabs are built into `uptime.lua`
-now and appear on their own when you are in that game. The standalone
-file still works if you prefer it separate; loading both is harmless,
-the second one just stops itself.
+A separate BloxStrike script — buys and opens cases and talks to a
+Discord bot. Load it alongside this one if you want it; it is not
+needed for the AFK tool.
 
 ## Also in this repo
 
